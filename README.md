@@ -57,6 +57,7 @@ npm run check:links  # 본문 링크가 기준 커밋과 실제 파일을 가리
   - [9장. 중첩 필드 2: 중첩된 상태와 에러](book/02-react-hook-form/09-nested-state-and-errors.md)
   - [10장. 중첩 필드 3: 경로를 타입으로 표현하기](book/02-react-hook-form/10-path-types.md)
   - [11장. 읽은 상태 키만 구독한다](book/02-react-hook-form/11-proxy-form-state.md)
+  - [12장. watch와 useWatch는 어디를 다시 실행하는가](book/02-react-hook-form/12-watch.md)
 - [3부. 서버의 데이터를 내 화면에 빌려 놓는 방법](book/03-tanstack-query/00-overview.md)
   - [1장. 서버 상태는 왜 effect 하나로 끝나지 않는가](book/03-tanstack-query/01-server-state.md)
   - [2장. 구독은 콜백 목록보다 수명에 가깝다](book/03-tanstack-query/02-subscribable.md)
