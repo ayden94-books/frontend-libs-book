@@ -53,6 +53,26 @@ for (const file of files) {
         const last = Number(end ?? start)
         if (Number(start) > last || last > length) {
           errors.push(`${at} 줄 범위 L${start}-L${last}가 ${path}(${length}줄)를 벗어난다`)
+        } else {
+          // 링크 바로 뒤(빈 줄과 경로 표기 줄만 사이에 둔) 코드 블록은 그 범위의 발췌로 본다.
+          // 발췌의 의미 있는 줄은 모두 링크한 범위 안에 있어야 한다. 생략 표시(...)와 주석은 건너뛴다.
+          let next = index + 1
+          while (next < lines.length && (lines[next].trim() === '' || /^\`(?!labs\/)[^\`]+\`:?$/.test(lines[next].trim()))) next++
+          if (next < lines.length && /^\`\`\`\w+/.test(lines[next]) && line.trim().endsWith(':') === false && /#L\d+/.test(match[0])) {
+            const range = new Set(
+              readFileSync(local, 'utf8').split('\n').slice(Number(start) - 1, last).map((text) => text.trim()),
+            )
+            let close = next + 1
+            while (close < lines.length && !lines[close].startsWith('\`\`\`')) close++
+            const missing = lines
+              .slice(next + 1, close)
+              .map((text) => text.trim())
+              .filter((text) => text && !/^(\/\/|\/\*|\*|#)/.test(text) && !/^(\.\.\.|…)/.test(text) && !text.includes('// ...'))
+              .filter((text) => !range.has(text))
+            if (missing.length) {
+              errors.push(`${at} L${start}-L${last} 발췌 중 ${missing.length}줄이 ${path}의 그 범위에 없다: ${missing[0].slice(0, 60)}`)
+            }
+          }
         }
       }
     }
