@@ -9,7 +9,7 @@ const plan = {
   '01-zustand': ['00-overview', '01-global-state', '02-vanilla-store', '03-react-binding', '04-selectors', '05-global-state-pitfalls', '06-middleware-principle', '07-reading-middlewares', '08-middleware-types', '09-persist', '10-hydration-and-ssr'],
   '02-react-hook-form': ['00-overview', '01-why-forms-are-hard', '02-form-core', '03-nested-paths', '04-register-uncontrolled', '05-defaults-dirty-reset', '06-builtin-validation', '07-validation-timing', '08-resolver', '09-nested-state-and-errors', '10-path-types', '11-proxy-form-state', '12-watch', '13-controlled-components', '14-field-array'],
   '03-tanstack-query': ['00-overview', '01-server-state', '02-subscribable', '03-query-and-cache', '04-dedup-retry', '05-query-observer', '06-react-binding', '07-managers', '08-gc', '09-mutation-invalidation', '10-infinite', '11-suspense-errors', '12-hydration'],
-  '04-base-ui': ['05-store'],
+  '04-base-ui': ['00-overview', '01-headless', '02-render-prop', '03-merge-props', '04-state-attributes', '05-store', '06-popup-store', '07-focus', '08-dismiss', '09-transitions'],
   '05-tailwindcss': ['00-overview', '01-utility-css-and-v4', '02-css-parser-ast', '03-scanning-candidates', '04-parsing-candidates', '05-theme', '06-utilities', '07-variants', '08-compile-output', '09-directives'],
   '99-closing': ['00-closing'],
 }
