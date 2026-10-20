@@ -68,6 +68,21 @@ for (const file of markdownFiles(bookDir).sort()) {
   })
 
   const found = proseSentences(text)
+  // 저자가 겪었다고 확인하지 않은 과거 경험을 1인칭으로 단정하지 않는다. 현재형 의견("제가 중요하게 보는 것은")은 허용한다.
+  // 과거형은 '습니다' 바로 앞 음절의 받침이 ㅆ(종성 번호 20)인지로 판단한다: 했·놀랐·쉬웠·멈췄 등.
+  const isPastSyllable = (char) => {
+    const code = char.charCodeAt(0) - 0xac00
+    return code >= 0 && code < 11172 && code % 28 === 20
+  }
+  for (const sentence of found) {
+    if (!/(^|[\s"“(‘])(저는|제가|저도|제게|저에게|저를)\s/.test(sentence)) continue
+    const ending = sentence.match(/(.)습니다\.$/)
+    const pastExperience = (ending && isPastSyllable(ending[1])) ||
+      /(배운|얻은|바뀐|바꾼|깨달은|바꾸게 된|알게 된|갖게 된|생긴) (점|것|기준|습관|질문|생각|방법)/.test(sentence)
+    if (pastExperience) {
+      errors.push(`${rel} 확인하지 않은 1인칭 경험담: ${sentence.slice(0, 70)}`)
+    }
+  }
   // 합니다체가 아닌 평서문: '다.'로 끝나지만 '니다.'로 끝나지 않는 문장.
   const plain = found.filter((sentence) => /다\.$/.test(sentence) && !/니다\.$/.test(sentence))
   sentences += found.length
