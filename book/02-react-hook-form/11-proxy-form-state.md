@@ -1,197 +1,315 @@
-# 11장. 읽은 상태 키만 구독한다
+# 11장. 읽는 순간 구독이 시작됩니다
 
-이 장의 질문은 “errors만 보여 주는 컴포넌트가 dirty 변화에도 다시 렌더링되어야 하는가”다. 코어와 React를 분리했어도 모든 알림에 모든 컴포넌트가 반응하면 첫 장의 문제를 다른 위치로 옮겼을 뿐이다. 이 장에서는 상태를 읽는 순간 관심 키를 기록하고, 그 키가 바뀐 알림만 렌더링으로 연결한다.
+오류 메시지만 보여 주는 컴포넌트가 왜 dirty 변화에도 다시 실행되어야 할까요? 폼 코어를 리액트 바깥으로 옮겼어도 모든 알림을 모든 화면에 전달하면 비용은 다른 곳으로 이동했을 뿐입니다. 저는 `formState`를 평범한 상태 객체라고 생각하다가, 속성을 읽는 코드에 기록 동작이 숨어 있다는 것을 보고 이 구조를 다시 보게 됐습니다.
 
-## 하나의 formState 객체가 넓은 구독을 만든다
+React Hook Form은 화면이 어떤 상태 키를 읽었는지 기억합니다. 그리고 알림이 왔을 때 그 키와 관련이 있는지 확인합니다. 이번 장에서는 `getProxyFormState`와 `shouldRenderFormState`, `useFormState`를 이어 읽겠습니다. 프록시라는 이름이 실제로 어떤 자바스크립트 문법을 사용하는지도 소스에서 확인해 보겠습니다.
 
-폼 상태에는 isDirty, touchedFields, errors, isSubmitting처럼 서로 다른 시점에 바뀌는 값이 들어 있다. 제출 버튼은 isSubmitting만 필요할 수 있고, 오류 요약은 errors만 필요할 수 있다. 둘 다 formState 전체를 구독하면 이름 한 글자를 입력해 dirty가 바뀌었을 때 제출 버튼도 다시 실행된다.
+## 프록시지만 new Proxy는 없습니다
 
-컴포넌트마다 어떤 키를 읽을지 옵션으로 명시하게 만들 수도 있다. 그러나 사용자가 JSX에서 실제로 읽은 키와 구독 옵션이 어긋나면 화면이 갱신되지 않거나 불필요한 구독이 남는다. 읽기 자체를 추적하면 두 정보를 같은 행동에서 얻을 수 있다.
+```ts
+// =======================
+// 예제 11.1: 상태 속성을 getter로 만드는 전체 핵심 (src/logic/getProxyFormState.ts 14~32행)
+// =======================
+  const result = {} as typeof formState;
 
-이것이 formState의 프록시(proxy) 역할이다. 여기서 프록시는 읽기를 가로채는 개념을 뜻한다. 기준 버전의 `getProxyFormState`가 반드시 JavaScript의 `new Proxy`를 호출한다는 뜻은 아니다. 실제 구현은 `Object.defineProperty`로 각 키에 getter를 정의한다.
+  for (const key in formState) {
+    Object.defineProperty(result, key, {
+      get: () => {
+        const _key = key as keyof FormState<TFieldValues> & keyof ReadFormState;
 
-## 먼저 알림을 키 단위로 나눈다
+        if (control._proxyFormState[_key] !== VALIDATION_MODE.all) {
+          control._proxyFormState[_key] = !isRoot || VALIDATION_MODE.all;
+        }
 
-읽기를 추적하더라도 코어가 매번 전체 상태를 보낸다면 무엇이 바뀌었는지 구분하기 어렵다. 미니 코어의 publish는 이전 상태와 patch를 비교하여 changed 객체에 실제로 달라진 키만 넣는다. 값 알림은 별도의 values 필드로 전달한다.
+        localProxyFormState && (localProxyFormState[_key] = true);
+        return formState[_key];
+      },
+    });
+  }
 
-예를 들어 이름이 빈 문자열에서 `a`가 되면 isDirty와 dirtyFields가 바뀐다. 다음에 `ab`가 되어도 isDirty는 여전히 true이고 dirtyFields의 표시도 같을 수 있다. 값은 바뀌지만 이 두 상태 키에는 새 변화가 없다. errors만 읽는 컴포넌트는 두 입력 모두에서 렌더링할 필요가 없다.
+  return result;
+};
+```
 
-이 설계에서 상태 알림의 키 집합은 변경 내용을 표현한다. 읽은 키 집합은 컴포넌트의 관심을 표현한다. 두 집합에 교집합이 있으면 렌더링한다. 이 규칙을 코드로 옮기면 작은 구독 필터가 된다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getProxyFormState.ts#L14-L32)
 
-## getter로 읽은 키를 기록한다
+원본은 `Object.defineProperty`로 각 키에 getter를 정의합니다. `new Proxy`의 get 트랩을 사용하지 않습니다. 여기서 **프록시(proxy)**는 읽기 사이에 다른 동작을 끼우는 역할을 가리키는 이름입니다. 이름만 보고 구현 기법을 단정하지 않는 것이 소스를 읽는 첫걸음입니다.
 
-`labs/02-react-hook-form/mini/useMiniForm.tsx`
+getter가 실행되면 먼저 관심 표시를 남기고 실제 `formState`의 값을 반환합니다. 사용자는 `formState.errors`처럼 평범한 속성 접근을 하지만, 내부에는 “이 화면은 errors를 읽었습니다”라는 기록이 생깁니다. 구독 목록과 렌더에서 읽는 키를 별도로 두 번 작성하지 않게 하는 설계입니다.
 
-```tsx
-export function useMiniFormState(control: MiniControl) {
-  const readKeys = useRef(new Set<keyof FormState>())
-  const [, render] = useReducer((count: number) => count + 1, 0)
-  useLayoutEffect(() => control.subscribe((event) => {
-    if ((Object.keys(event.state) as (keyof FormState)[]).some((key) => readKeys.current.has(key))) {
-      render()
-    }
-  }), [control])
-  return useMemo(() => {
-    const result = {} as FormState
-    for (const key of Object.keys(control.getState()) as (keyof FormState)[]) {
-      Object.defineProperty(result, key, {
-        get() { readKeys.current.add(key); return control.getState()[key] },
-      })
-    }
-    return result
-  }, [control])
+이 방식은 모든 중첩 객체를 재귀 프록시로 감싸지 않습니다. 최상위 `errors`를 읽으면 errors 키에 관심이 기록되고, 그 안의 `profile.name`까지 자동으로 별도 경로 구독이 생기는 것은 아닙니다. 상태 종류의 구독과 필드 이름 범위의 구독은 서로 다른 장치입니다. 이름 범위는 `useFormState` 옵션과 코어의 필터가 담당합니다.
+
+getter는 클로저로 전달받은 `formState`를 읽습니다. 언제나 코어의 최신 객체를 직접 조회하는 live view라고 생각하면 안 됩니다. 해당 렌더의 상태 스냅샷을 감싼 표면입니다. 새 알림으로 리액트 상태가 바뀌면 훅이 새 프록시 표면을 만들고, 다음 렌더에서 새 값을 읽습니다.
+
+## root의 관심과 자식의 관심은 다르게 기록됩니다
+
+코어의 `_proxyFormState`에는 true 또는 `'all'`이 들어갈 수 있습니다. 루트에서 읽으면 `'all'`을 기록하고, 지역 상태 훅에서 읽으면 true를 기록합니다. 여기서 all은 검증 모드 all과 같은 문자열 상수를 사용하지만 의미는 구독 범위입니다. 같은 상수를 참조한다고 두 기능이 같은 정책을 뜻하지는 않습니다.
+
+왜 boolean 하나로 끝내지 않을까요? 자식이 isDirty를 읽었다고 폼 루트까지 그 변화로 다시 렌더링해야 하는 것은 아닙니다. 코어는 해당 상태를 계산할 필요가 있다는 사실은 알아야 하지만, 루트가 그 상태를 직접 읽었다는 표시와는 구분해야 합니다. 계산의 필요성과 렌더의 소유 위치를 나눈 것입니다.
+
+이미 root 관심인 all이 기록되었다면 자식 getter가 그것을 true로 낮추지 않습니다. 한 자식의 읽기가 루트의 기존 요구를 지우면 루트 화면이 갱신되지 않을 수 있기 때문입니다. 관심 정보는 서로 덮어쓰는 단순한 마지막 값이 아니라, 더 넓은 요구를 보존하는 방향으로 쌓입니다.
+
+`localProxyFormState`가 있으면 그 객체에도 true를 씁니다. 이 지역 표시는 특정 `useFormState` 호출이 어떤 키를 읽었는지 나타냅니다. 코어 전체의 계산 관심과 지역 렌더의 관심을 함께 기록하는 셈입니다. 둘 중 하나만 있으면 필요한 계산을 놓치거나 불필요한 루트 렌더를 만들기 쉽습니다.
+
+이 구분은 자동 최적화처럼 보이지만 원리가 분명합니다. 읽기 시점에 관심을 등록하고, 알림 시점에 그 관심을 검사합니다. 개발자는 같은 데이터를 여러 곳에 복사하지 않고도 상태를 소비하는 위치를 옮겨 렌더 범위를 바꿀 수 있습니다.
+
+## 읽지 않은 키는 조건식에 숨어 있을 수 있습니다
+
+getter는 실제로 실행될 때만 기록됩니다. 조건식의 앞부분에서 short-circuit가 일어나 뒤의 `isValid` 접근이 실행되지 않으면, 그 렌더에서는 isValid 관심이 등록되지 않을 수 있습니다. 화면에 필요한 상태를 구조 분해로 먼저 읽는 패턴이 이해하기 쉬운 이유입니다. 읽기와 사용 조건을 분리하면 무엇을 구독하는지 코드에서 보입니다.
+
+그렇다고 모든 키를 미리 읽는 것이 좋은 것은 아닙니다. 필요하지 않은 상태를 읽으면 계산과 알림의 범위가 넓어질 수 있습니다. 제출 버튼이 isSubmitting만 필요하다면 그 키만 읽고, 오류 목록은 errors를 읽는 별도 컴포넌트에서 구독할 수 있습니다. 정보가 필요한 위치와 읽기 위치를 맞추는 편이 좋습니다.
+
+이벤트 핸들러 안에서만 상태를 읽는 경우도 렌더 구독과 구분해야 합니다. 클릭할 때 현재 오류를 한 번 확인하려는 것인지, 오류가 바뀔 때마다 화면을 갱신하려는 것인지 의도가 다릅니다. getter가 언제 호출되었는지는 구독 준비 시점에 영향을 줍니다. 렌더에 필요한 상태는 렌더 과정에서 명확히 읽는 편이 동작을 예측하기 쉽습니다.
+
+원본은 매 렌더마다 관심 표시를 모두 false로 지우는 구조가 아닙니다. 한 번 읽은 키의 관심이 누적될 수 있습니다. 따라서 “이번 렌더에서 읽지 않았으니 즉시 구독이 해제됩니다”라는 모델은 맞지 않습니다. 이 getter는 읽기 추적을 제공하지만 완전한 동적 의존성 그래프를 매번 재구성하는 엔진은 아닙니다.
+
+## 평범한 객체 복사와도 차이가 있습니다
+
+`Object.defineProperty` 호출에는 enumerable을 true로 지정하지 않습니다. 따라서 이 getter 표면을 객체 전개로 복사하는 일이 직접 속성을 읽는 것과 같다고 가정하면 안 됩니다. 타입은 FormState처럼 보이지만 런타임 속성 기술자는 평범한 객체 리터럴과 다릅니다.
+
+필요한 키를 직접 구조 분해하면 해당 getter를 읽습니다. 반면 모든 키를 열거해 평범한 스냅샷을 만들려는 코드는 어떤 속성이 열거 가능한지부터 확인해야 합니다. 이 소스는 `formState`를 자유롭게 복제할 DTO보다, 상태 접근을 기록하는 읽기 표면으로 설계합니다.
+
+이 사실을 애플리케이션의 내부 구현 세부에 과도하게 의존할 이유는 없습니다. 공식 공개 사용 형태처럼 필요한 속성을 직접 읽으면 됩니다. 다만 디버깅 중 객체를 펼쳤는데 예상한 필드가 보이지 않는 상황을 데이터가 없어진 것으로 해석하지 않도록, 실제 getter 구현을 아는 것이 도움이 됩니다.
+
+비슷한 프록시 설계를 다른 코드에 적용할 때는 열거 가능성과 속성 기술자도 계약의 일부입니다. get만 정의했다고 객체 리터럴의 모든 동작이 그대로 보존되는 것은 아닙니다. 읽기 인터페이스를 감싸는 장치는 사용자가 어떤 문법으로 접근하는지까지 고려해야 합니다.
+
+## 알림의 키와 관심의 키를 비교합니다
+
+```ts
+// =======================
+// 예제 11.2: 상태 알림을 렌더 후보로 판정 (src/logic/shouldRenderFormState.ts 9~28행)
+// =======================
+export default <T extends FieldValues, K extends ReadFormState>(
+  formStateData: Partial<FormState<T>> & {
+    name?: InternalFieldName;
+    values?: T;
+  },
+  _proxyFormState: K,
+  isRoot?: boolean,
+) => {
+  const keys = Object.keys(formStateData).filter((key) => key !== 'name');
+
+  return (
+    !keys.length ||
+    (isRoot && keys.length >= Object.keys(_proxyFormState).length) ||
+    keys.find(
+      (key) =>
+        _proxyFormState[key as keyof ReadFormState] ===
+        (!isRoot || VALIDATION_MODE.all),
+    )
+  );
+};
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/shouldRenderFormState.ts#L9-L28)
+
+`shouldRenderFormState`는 payload에서 name을 제외한 키 목록을 한 번 만듭니다. name은 상태 종류가 아니라 사건의 주소이기 때문입니다. 그다음 키가 없거나, 루트의 넓은 알림 조건에 해당하거나, 관심 있는 키를 찾으면 truthy 결과를 반환합니다.
+
+이 함수는 이전값과 새값을 깊게 비교하지 않습니다. 그런 비교는 오류나 dirty를 계산하고 알림을 만드는 쪽에서 이미 수행될 수 있습니다. 여기서는 어떤 종류의 상태가 알림에 들어 있는지를 봅니다. 함수 이름에 render가 들어 있다고 최종 화면의 변화량까지 계산하는 것은 아닙니다.
+
+또한 반환값이 항상 boolean은 아닙니다. `keys.find`가 찾은 키 문자열을 반환할 수 있습니다. 코어는 조건식에서 이를 사용하므로 truthy이면 충분합니다. 원본 테스트도 `'isDirty'` 같은 키를 기대합니다. 내부 도우미의 이름과 반환 타입을 읽을 때 이런 작은 차이를 놓치지 않는 것이 좋습니다.
+
+name만 있는 알림은 name을 제외하면 키가 없습니다. 이 경우 통과합니다. 루트 watch처럼 특정 값 변화가 이미 다른 경로에서 관심 있는 것으로 판정되어 이름만 보내는 경우를 연결할 수 있습니다. “비어 있는 payload는 무조건 의미가 없습니다”라고 간주하지 않는 이유입니다.
+
+루트에서는 들어온 상태 키 수가 관심 객체의 키 수 이상인 넓은 알림도 통과시킵니다. reset처럼 여러 상태를 함께 알리는 상황과 일반 필드별 부분 알림을 구분하는 조건입니다. 이 함수가 모든 키의 실제 값 변화를 비교하지 않는다는 점을 다시 확인할 수 있습니다.
+
+## root에서는 true만으로 렌더하지 않습니다
+
+마지막 비교는 `!isRoot || VALIDATION_MODE.all`입니다. 지역 구독이면 true를 찾고, 루트 구독이면 all을 찾습니다. 그래서 자식이 읽어서 코어에 true로 표시된 키가 바뀌어도, 루트가 직접 읽지 않았다면 그 부분 알림만으로 루트를 깨우지 않을 수 있습니다.
+
+원본 테스트는 이 차이를 두 사례로 나눕니다. root 구독에서 관심 값이 all이면 해당 키를 반환하지만 true만 있으면 undefined를 반환합니다. getter와 렌더 필터를 따로 읽으면 이 문자열의 의미를 놓치기 쉽습니다. 쓰는 쪽과 읽는 쪽의 조건을 연결해야 계약이 완성됩니다.
+
+이 구조는 전역적인 계산 필요성과 지역적인 표시 필요성을 동시에 다룹니다. 자식 하나가 isValid를 읽으면 검증 결과를 계산할 이유는 생기지만, 폼을 그리는 부모까지 모든 유효성 변화에 참여할 필요는 없습니다. 최적화의 단위가 저장소 하나가 아니라 구독자별 관심이라는 것을 보여 줍니다.
+
+다만 부모가 이미 같은 키를 읽고 있다면 자식으로 표시를 옮겼다고 루트 구독이 자동으로 사라진다고 보장할 수 없습니다. 읽기 위치를 설계할 때는 실제 루트의 접근도 함께 정리해야 합니다. 화면을 나누는 것과 구독을 나누는 것은 관련되어 있지만 별도의 코드 변경입니다.
+
+## useFormState는 자기만의 리액트 상태를 가집니다
+
+```ts
+// =======================
+// 예제 11.3: 지역 스냅샷과 읽기 표시를 준비 (src/useFormState.ts 38~55행)
+// =======================
+  const getCurrentFormState = () => ({
+    ...control._formState,
+    defaultValues:
+      control._defaultValues as FormState<TFieldValues>['defaultValues'],
+  });
+
+  const [formState, updateFormState] =
+    React.useState<FormState<TFieldValues>>(getCurrentFormState);
+  const _localProxyFormState = React.useRef({
+    isDirty: false,
+    isLoading: false,
+    dirtyFields: false,
+    touchedFields: false,
+    validatingFields: false,
+    isValidating: false,
+    isValid: false,
+    errors: false,
+  });
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useFormState.ts#L38-L55)
+
+`useFormState`는 코어의 현재 상태에서 자기 리액트 상태를 초기화합니다. 그리고 지역 관심 객체를 ref에 보관합니다. 같은 control을 받더라도 이 훅을 호출한 컴포넌트마다 별도의 화면 상태와 관심 표시가 생깁니다. 이것이 렌더를 호출 위치에 격리하는 핵심입니다.
+
+초기 스냅샷에는 코어의 기본값도 함께 넣습니다. 전체 폼 상태와 기본값 저장소가 내부에서는 분리되어 있지만, 화면에서는 formState.defaultValues라는 읽기 표면을 제공할 수 있습니다. 내부 저장 위치와 공개 객체의 모양이 반드시 일대일일 필요는 없습니다.
+
+지역 관심 객체는 값이 아니라 boolean 표시입니다. `isDirty: false`는 폼이 깨끗하다는 뜻이 아니라 아직 이 훅이 isDirty를 읽지 않았다는 뜻입니다. 이름이 같기 때문에 실제 상태와 관심 상태를 혼동하기 쉽습니다. 하나는 데이터이고 다른 하나는 데이터를 계산하고 전달할 필요성에 관한 메타데이터입니다.
+
+이 ref는 리렌더 때문에 초기화되지 않습니다. 매 렌더 새로 false 객체를 만들면 이전에 기록한 관심과 이미 설치한 구독이 다른 객체를 볼 수 있습니다. 읽기 기록의 수명도 훅 인스턴스의 수명과 맞춰야 합니다. 1장에서 코어를 ref에 보관한 것과 같은 수명 문제를 더 작은 단위에서 해결합니다.
+
+## 이름 필터와 상태 키 필터는 함께 적용됩니다
+
+```ts
+// =======================
+// 예제 11.4: 지역 상태 구독과 해제 (src/useFormState.ts 60~82행)
+// =======================
+  useIsomorphicLayoutEffect(() => {
+    resyncIfNeeded(!disabled, getCurrentFormState, updateFormState);
+
+    const unsubscribe = control._subscribe({
+      name,
+      formState: _localProxyFormState.current,
+      exact,
+      callback: (formState) => {
+        !disabled &&
+          updateFormState({
+            ...control._formState,
+            ...formState,
+            defaultValues:
+              control._defaultValues as FormState<TFieldValues>['defaultValues'],
+          });
+      },
+    });
+
+    return () => {
+      unsubscribe();
+      snapshot(!disabled, getCurrentFormState);
+    };
+  }, [control, name, disabled, exact, resyncIfNeeded, snapshot]);
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useFormState.ts#L60-L82)
+
+구독 요청에는 name, exact, 지역 관심 객체가 들어갑니다. 코어의 `_subscribe`는 이름 관계를 먼저 확인하고 상태 키 필터도 통과한 경우 콜백을 호출합니다. 오류라는 종류가 맞더라도 관련 없는 필드의 오류라면 해당 지역 화면을 갱신할 필요가 없을 수 있습니다.
+
+name을 지정했다고 반환 데이터에서 다른 이름의 상태를 잘라 내는 것은 아닙니다. 콜백은 코어 상태와 payload를 합쳐 지역 상태를 갱신합니다. name은 주로 어떤 알림에 반응할지 정하는 범위입니다. 따라서 `useFormState({ name: 'email' })`가 이메일만 들어 있는 완전히 별도의 폼 상태를 만드는 것은 아닙니다.
+
+이 차이는 전체 상태인 isDirty를 읽을 때 중요합니다. 특정 이름으로 알림을 좁히면서 폼 전체 플래그를 기대하면 다른 필드의 변경이 항상 같은 시점에 전달된다고 가정할 수 없습니다. 필드별 수정 여부를 원한다면 dirtyFields의 해당 경로와 이름 구독을 함께 생각해야 합니다. 데이터 의미와 알림 범위가 맞아야 화면도 정확합니다.
+
+exact는 이름 관계를 얼마나 엄격하게 볼지 정합니다. 자세한 문자열 조건은 다음 장에서 읽겠지만, 상태 키를 정확하게 구독한다는 뜻이 아니라 필드 이름 일치 방식의 옵션입니다. 두 필터의 축을 구분하면 왜 errors를 읽는 것만으로는 필드 하나의 구독이 되지 않는지 이해할 수 있습니다.
+
+## disabled는 폼을 비활성화하는 옵션과 다릅니다
+
+이 훅의 disabled는 지역 구독 결과를 리액트 상태에 반영할지에 사용됩니다. 콜백 안에서도 `!disabled`를 확인합니다. 입력 DOM의 disabled나 폼 전체의 검증 제외와 같은 뜻으로 읽으면 안 됩니다. 옵션이 선언된 API의 책임에 따라 같은 단어도 다른 동작을 가집니다.
+
+이펙트의 의존성에는 control, name, disabled, exact가 있습니다. 이름이나 범위가 바뀌면 이전 구독을 해제하고 새 구독을 설치합니다. 이때 기존 연결을 남겨 두면 한 화면이 이전 필드와 새 필드의 알림을 모두 받을 수 있습니다. 선택 구독의 정확성에는 필터 조건뿐 아니라 구독의 교체 수명도 필요합니다.
+
+정리 함수는 unsubscribe를 호출하고 재연결용 스냅샷을 남깁니다. 기준 버전은 `useResyncOnReconnect`를 통해 연결이 끊겼다 돌아올 때 상태를 맞출 경로를 갖습니다. 단순히 “마운트할 때 구독하고 언마운트할 때 해제합니다”로만 설명하면 이 재연결 상태 확인을 놓칠 수 있습니다.
+
+이 장의 실습은 일반적인 마운트와 해제, 필드별 오류 구독을 확인합니다. Activity의 모든 숨김·재표시 조합까지 실행했다고 주장하지 않습니다. 코드는 재연결 장치를 포함하지만, 테스트가 다룬 경계와 읽기만 한 경계는 구분해서 보고해야 합니다.
+
+## isValid 읽기는 계산을 요청할 수도 있습니다
+
+```ts
+// =======================
+// 예제 11.5: 유효성 계산 요청과 지역 프록시 반환 (src/useFormState.ts 84~98행)
+// =======================
+  React.useEffect(() => {
+    _localProxyFormState.current.isValid && control._setValid(true);
+  }, [control]);
+
+  return React.useMemo(
+    () =>
+      getProxyFormState(
+        formState,
+        control,
+        _localProxyFormState.current,
+        false,
+      ),
+    [formState, control],
+  );
 }
 ```
 
-readKeys는 렌더 사이에 유지되어야 하므로 ref에 둔다. 상태 getter를 읽는다고 그 자체로 렌더를 예약하지 않는다. 단지 구독 관심을 기록하고 값을 돌려준다. 실제 렌더 예약은 나중에 관심 있는 알림이 왔을 때 수행한다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useFormState.ts#L84-L98)
 
-useReducer의 숫자는 화면 데이터가 아니다. 코어가 가진 새 상태를 다시 읽게 만드는 렌더 신호다. 값 자체를 이 숫자 상태에 복제하지 않으므로 코드는 짧지만, 렌더별 스냅샷을 제공하는 원본과 다른 점이 생긴다. 뒤에서 이 차이를 분리해서 설명한다.
+지역에서 isValid를 읽었다면 이펙트가 `control._setValid(true)`를 호출합니다. 화면이 이 값을 필요로 한다는 사실이 계산을 켜는 요청이 될 수 있습니다. 상태 읽기는 알림 필터만 바꾸는 것이 아니라 아직 계산하지 않은 파생 상태를 준비하도록 만들기도 합니다.
 
-반환 객체는 control이 같으면 같은 참조를 유지한다. 각 getter는 호출 시점에 `control.getState()[key]`를 읽는다. 따라서 객체를 보관해 두어도 코어의 현재 상태를 읽을 수 있다. 하지만 이 속성을 React의 동시 렌더링에 대한 완전한 안전성으로 해석해서는 안 된다.
+따라서 성능을 분석할 때 “리렌더가 몇 번인가”만 세면 일부 비용을 놓칩니다. isValid를 새로 읽으면 전체 규칙 확인이 필요할 수 있고, errors만 읽는 경우와 다른 작업량을 가질 수 있습니다. 구독하는 데이터의 의미가 계산 비용과 연결됩니다. 항상 모든 상태를 펼쳐 보관하는 패턴은 이 선택성을 약하게 만들 수 있습니다.
 
-## 원본도 키 읽기를 기록하지만 범위를 나눈다
+마지막 `getProxyFormState` 호출의 네 번째 인자는 false입니다. 이 훅이 루트가 아니라 지역 소비자임을 표시합니다. 같은 getter 구현을 사용하되 전역 관심에는 true를 남기고 지역 관심을 기록합니다. 1장의 useForm은 기본 인자인 root 모드를 사용했으므로, 두 훅이 같은 함수를 다른 계약으로 재사용하는 것입니다.
 
-원본 [`src/logic/getProxyFormState.ts` L14-L31](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getProxyFormState.ts#L14-L31)는 상태의 각 키에 getter를 만들고, 읽히면 control의 `_proxyFormState`와 선택적인 localProxyFormState를 표시한다. 마지막에는 전달받은 formState 스냅샷의 값을 반환한다.
+`useMemo`는 상태와 control이 바뀌었을 때 새 읽기 표면을 만듭니다. 관심 ref 자체는 유지됩니다. 오래 살아야 할 관심 기록과 렌더에 맞춰 바뀌어야 할 값 표면을 다시 분리합니다. 이 장 전체의 구조가 수명이 다른 정보를 나누는 반복이라는 것을 볼 수 있습니다.
 
-원본의 `_proxyFormState` 표시값에는 true뿐 아니라 `VALIDATION_MODE.all`이 사용된다. 여기의 all은 검증 시점 옵션을 그대로 실행한다는 뜻이 아니라 루트 구독을 구분하는 표시값으로 쓰인다. 같은 상수 문자열이 다른 문맥에 쓰인다고 의미까지 같다고 읽으면 안 된다.
+## 루트에서 꺼내 자식에게 주면 구독도 옮겨질까요
 
-useForm의 루트 상태와 useFormState의 지역 상태는 렌더링 경계가 다르다. 루트에서 읽은 키는 루트 갱신을 요청할 수 있지만, 자식의 useFormState에서 읽은 키는 그 자식 훅의 상태를 갱신하도록 구성할 수 있다. 이 구분이 없으면 자식으로 상태 표시를 옮겨도 부모가 계속 렌더링될 수 있다.
+루트에서 `const { errors } = formState`로 읽은 뒤 자식에게 errors를 prop으로 주면 읽기는 이미 루트에서 일어났습니다. 자식이 화면을 그리더라도 관심 표시는 루트 getter에 남습니다. 컴포넌트 파일을 나누는 것만으로 구독 위치가 바뀌지는 않습니다.
 
-미니는 각 `useMiniFormState` 호출이 독립적인 Set과 구독을 가진다. 전역 추적 플래그를 통해 코어 계산까지 지연하는 원본 구조는 만들지 않았다. 따라서 “읽지 않으면 렌더링하지 않는다”는 부분은 보여 주지만 “읽지 않으면 계산 자체도 하지 않는다”는 모든 최적화까지 재현하지 않는다.
+반면 부모는 control만 넘기고 자식이 `useFormState`를 호출해 errors를 읽으면 지역 상태 갱신이 자식에 생깁니다. 같은 코어를 사용하지만 리액트 상태의 소유 위치가 달라집니다. 렌더 범위를 좁히는 핵심은 데이터 전달의 외형보다 누가 구독 상태를 소유하는지입니다.
 
-## shouldRenderFormState는 단순 교집합보다 넓다
+물론 부모가 다른 이유로 렌더링하면 일반적인 리액트 자식 렌더 규칙이 적용됩니다. useFormState가 부모로부터 오는 모든 렌더를 차단하는 것은 아닙니다. 이 훅이 격리하는 것은 폼 상태 알림이 직접 일으키는 갱신입니다. 메모이제이션이나 부모 props의 안정성은 별도의 문제입니다.
 
-원본 [`src/logic/shouldRenderFormState.ts` L17-L27](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/shouldRenderFormState.ts#L17-L27)는 name을 제외한 알림 키를 구한다. 키가 없는 신호, 루트의 넓은 알림, 추적된 키 일치 여부를 함께 판단한다.
+실습에서 렌더 횟수를 세는 이유도 이 경계를 확인하기 위해서입니다. 부모를 일부러 다시 렌더시키지 않은 상태에서 특정 오류를 넣고, 해당 상태를 구독한 자식만 반응하는지 봅니다. 폼 라이브러리의 알림과 리액트 부모 렌더를 섞으면 어떤 장치가 일을 줄였는지 판단하기 어렵습니다.
 
-name만 있는 알림은 실제 상태값을 포함하지 않지만 특정 갱신을 알리는 신호로 사용할 수 있다. 전체 상태를 포함한 알림도 일반적인 단일 키 알림과 다르게 처리할 수 있다. 미니처럼 항상 “changed 키와 readKeys의 교집합”만 보는 함수와 같지는 않다.
+## errors만 읽은 화면에 dirty 알림을 보내 봅니다
 
-이 차이를 알고 있어야 원본에서 빈 객체나 이름만 전달하는 코드를 봤을 때 실수로 불필요한 알림이라고 삭제하지 않는다. 알림의 의미는 페이로드에 담긴 값뿐 아니라 수신자가 해석하는 규칙까지 포함한다.
+실제 패키지 테스트는 errors만 읽는 컴포넌트와 dirtyFields만 읽는 컴포넌트를 나눕니다. 값을 바꾸어 dirty가 생길 때 오류 화면이 불필요하게 다시 실행되지 않는지 확인할 수 있습니다. 반대로 setError를 호출하면 오류 화면이 새 메시지를 보여 주어야 합니다. 알림을 막기만 하고 필요한 갱신도 놓치는 구현은 실패해야 합니다.
 
-원본 `useFormState`는 name과 exact로 필드 범위도 제한할 수 있다. 상태 키 필터와 필드 이름 필터는 별도 축이다. errors를 읽는다고 모든 필드의 오류를 반드시 구독해야 하는 것은 아니다. 미니는 상태 키 필터만 제공하고 이름 범위 제한은 구현하지 않는다.
+이 테스트에서는 마운트가 끝난 뒤의 렌더 횟수를 기준으로 사용합니다. 초기 준비와 구독 설치에서 생기는 렌더를 입력 변경 비용과 분리하기 위해서입니다. 또한 상태의 실제 표시값을 함께 확인합니다. 렌더 횟수 하나만 맞추는 것은 올바른 상태 전달을 증명하지 못합니다.
 
-## 실제 렌더 증가분을 확인한다
+이름을 지정한 오류 화면에서는 다른 이름에 오류를 넣는 사례도 필요합니다. 상태 종류가 errors로 같더라도 이름 필터가 관련 없는 변경을 걸러내는지 확인합니다. 그리고 관심 이름의 오류를 지웠을 때 화면도 지워지는지 봅니다. 생성과 해제 양쪽을 검사해야 오래된 오류가 남는 문제를 잡을 수 있습니다.
 
-`react.test.tsx`에는 isDirty만 읽는 Dirty와 errors만 읽는 Errors 컴포넌트가 있다. 같은 control을 사용하지만 각 훅의 readKeys는 다르다. 초기 마운트 이후 카운터를 저장하고 `'' → a → ab → ''` 순으로 shouldDirty 변경을 수행한다.
+해제 뒤에는 새 알림으로 화면을 갱신하지 않아야 합니다. 실제 훅의 cleanup과 코어 구독 해제가 연결되었는지 확인하는 부분입니다. 단순히 콜백을 mock으로 바꾸어 함수 호출 횟수만 검사하면 리액트 연결의 누락을 놓칠 수 있으므로, 필요한 사례는 실제 훅을 렌더링해 확인합니다.
 
-결과는 Dirty 두 번, Errors 0번의 추가 렌더다. 첫 입력에서 false가 true로 바뀌고, 두 번째 입력에서는 true가 유지되며, 마지막에 false로 돌아오기 때문이다. 오류 검증은 요청하지 않았으므로 errors는 바뀌지 않는다.
+## 선택 구독은 데이터를 더 작게 만드는 기술이 아닙니다
 
-`labs/02-react-hook-form/mini/react.test.tsx`
+이 장의 구조를 보면 코어는 여전히 전체 폼 상태를 알고 있습니다. 지역 훅도 콜백에서 전체 상태를 바탕으로 스냅샷을 만들 수 있습니다. 최적화는 전체 데이터를 여러 작은 저장소로 찢는 데서만 나오지 않습니다. 어떤 변화가 누구의 화면 작업을 요구하는지 분리하는 것만으로도 효과가 있습니다.
+
+이 방식의 장점은 관련된 상태를 한 코어에서 일관되게 유지할 수 있다는 것입니다. reset이나 제출처럼 여러 필드가 함께 바뀌는 작업은 같은 저장소에서 수행하고, 화면은 자기 관심에 따라 반응합니다. 반면 필터와 관심 추적이 잘못되면 필요한 알림을 놓칠 수 있으므로 그 경계가 테스트의 중요한 대상이 됩니다.
+
+선택 구독을 설계할 때는 발행 payload도 중요합니다. 매번 모든 상태 키를 보내면 어떤 종류가 실제로 달라졌는지 필터가 활용할 정보가 줄어듭니다. 원본 코어가 dirty, touched, errors의 변화에 맞춰 부분 payload를 만드는 이유가 여기에 있습니다. 읽기 추적과 부분 알림은 함께 있어야 의미가 커집니다.
+
+두 화면이 같은 control을 사용해도 읽은 상태 키가 다르면 다른 알림에 반응합니다. 렌더 증가분과 실제 표시값을 함께 확인합니다.
 
 ```tsx
-  act(() => { control.setValue('name', 'a', { shouldDirty: true }) })
-  act(() => { control.setValue('name', 'ab', { shouldDirty: true }) })
-  act(() => { control.setValue('name', '', { shouldDirty: true }) })
+// =======================
+// 예제 11.6: 상태 키별 렌더 격리
+// labs/02-react-hook-form/11-form-state/reading-form-state.test.tsx
+// =======================
+it('errors만 읽은 화면은 dirty 변화에 다시 렌더하지 않습니다', () => {
+  const { result } = renderHook(() => useForm<Values>({ defaultValues: { name: '', city: '' } }))
+  const renders = { errors: 0, dirty: 0 }
+  function Errors({ control }: { control: Control<Values> }) {
+    renders.errors++
+    const { errors } = useFormState({ control })
+    return <output aria-label="error">{errors.name?.message}</output>
+  }
+  function Dirty({ control }: { control: Control<Values> }) {
+    renders.dirty++
+    const { dirtyFields } = useFormState({ control })
+    return <output aria-label="dirty">{String(!!dirtyFields.name)}</output>
+  }
+  const view = render(<><Errors control={result.current.control} /><Dirty control={result.current.control} /></>)
+  const baseline = { ...renders }
 
-  expect([dirtyRenders - baseline[0], errorsRenders - baseline[1]]).toEqual([2, 0])
+  act(() => result.current.setValue('name', 'Ada', { shouldDirty: true }))
+
+  expect(renders.errors).toBe(baseline.errors)
+  expect(renders.dirty).toBeGreaterThan(baseline.dirty)
+  expect(view.getByLabelText('dirty').textContent).toBe('true')
+  act(() => result.current.setError('name', { type: 'server', message: 'taken' }))
+  expect(view.getByLabelText('error').textContent).toBe('taken')
+})
 ```
 
-이 테스트가 단순히 최종 isDirty가 false인지 확인하는 것과 다른 점은 중간 알림 경계를 검증한다는 것이다. 상태 결과는 맞아도 매 입력마다 두 컴포넌트를 모두 렌더링하는 구현이라면 이 테스트에서 실패한다.
+## 정리하면
 
-원본 [`src/__tests__/useFormState.test.tsx` L29-L91](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/__tests__/useFormState.test.tsx#L29-L91) 역시 자식에서 isDirty와 touched를 표시하면서 부모 카운터를 확인한다. 미니와 절대 초기 횟수를 맞추는 대신 같은 분리 원리를 읽는다.
+- formState는 최상위 속성 getter가 읽기를 기록하는 표면입니다.
+- 코어의 계산 관심, 루트 렌더 관심, 지역 훅 관심은 서로 구분됩니다.
+- 렌더 필터는 payload의 상태 키를 보고 이름 필터는 필드 경로를 봅니다.
+- useFormState는 자체 리액트 상태를 가져 폼 알림의 갱신 위치를 옮깁니다.
+- 필요한 값을 실제로 읽는 시점과 위치가 구독의 일부가 됩니다.
 
-## 읽는 위치가 구독을 바꾼다
-
-렌더에서 `const { isDirty } = formState`로 구조 분해하면 getter가 실행되어 관심 키로 등록된다. 반면 나중에 클릭 핸들러에서만 errors를 읽으면 마운트 시점에는 errors에 관심이 등록되어 있지 않을 수 있다. 첫 오류가 발생해도 해당 컴포넌트를 렌더링할 이유가 아직 없다는 점을 이해해야 한다.
-
-조건부 읽기도 같은 문제를 만든다. 어떤 분기에서만 errors를 읽는다면 그 분기가 한 번 실행되기 전에는 오류 구독이 없을 수 있다. 미니의 Set은 한 번 읽은 키를 계속 유지하므로 이후 분기가 사라져도 구독은 남는다. 매 렌더마다 키 집합을 정확히 다시 계산하는 모델은 아니다.
-
-이 누적 방식은 구독 누락을 줄이는 대신 관심이 넓어질 수 있다. 원본의 플래그도 읽기 이력을 활용하지만 전체 생명주기와 다른 구독의 추적까지 결합하므로, 미니의 Set과 모든 해제 정책이 같다고 설명하지 않는다.
-
-또한 getter 속성은 일반 값 속성과 열거 특성이 다를 수 있다. `Object.defineProperty`에서 enumerable을 설정하지 않으면 기본적으로 열거되지 않는다. 상태를 통째로 펼쳐 디버깅할 때 예상한 키가 보이지 않는 이유가 될 수 있다. 화면에서 필요한 속성을 직접 읽는 계약과 객체 직렬화를 위한 계약을 구분한다.
-
-## 키 단위 구독은 깊은 경로 구독이 아니다
-
-errors를 읽으면 그 상태 키에 관심을 등록한다. 그다음 `errors.user.name`을 읽었다고 미니가 자동으로 `user.name`까지 추적하는 것은 아니다. getter는 최상위 formState 키에만 설치되어 있다. 깊은 객체에도 재귀 프록시를 만드는 구현과는 다르다.
-
-따라서 errors만 구독한 컴포넌트는 다른 필드의 errors가 바뀌어도 렌더링할 수 있다. 원본은 useFormState의 name 옵션을 조합해 범위를 더 좁힐 수 있다. 값 경로를 구독하는 useWatch는 다음 장에서 별도로 다룬다.
-
-상태 키와 값 경로를 구분하면 API 이름의 역할도 명확해진다. isSubmitting처럼 폼 전체 상태에는 단일 필드 경로가 없고, user.name 값은 errors 키와 무관하게 바뀔 수 있다. 하나의 범용 프록시가 모든 종류의 구독을 자동으로 해결한다고 기대하지 않는다.
-
-## 스냅샷과 재연결의 한계
-
-원본 [`src/useFormState.ts` L44-L98](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useFormState.ts#L44-L98)는 React 상태 스냅샷을 유지하고, 구독 콜백에서 새 스냅샷을 만든 뒤 getProxyFormState로 감싼다. 또한 재연결 시 현재 상태와 이전 스냅샷을 맞추는 처리가 있다.
-
-미니는 getter가 현재 코어를 읽으므로 렌더별 스냅샷 고정이라는 계약이 약하다. subscribe 전에 상태가 바뀌는 경우나 React Activity로 구독이 끊겼다가 돌아오는 경우도 모두 재현하지 않는다. 이 장의 테스트는 일반적인 마운트 상태에서 알림과 키 선택이 어떻게 렌더 경계를 만드는지 확인한다.
-
-외부 저장소 훅을 실제 제품용으로 만든다면 이 경계를 더 엄격히 다뤄야 한다. 하지만 그 작업을 아무 설명 없이 미니 구현에 덧붙이면 상태 키 구독을 배우려는 장의 중심이 흐려진다. 원본에 추가된 생명주기 코드를 읽을 위치를 남기고, 실습의 보장 범위를 좁게 유지한다.
-
-## 세 구독자의 알림표를 만든다
-
-DirtyBadge는 isDirty, ErrorSummary는 errors, SubmitButton은 isSubmitting만 읽는다고 하자. 이름 첫 글자 입력, 두 번째 글자 입력, 실패 검증 완료, 제출 시작이라는 네 사건을 열로 두고 어떤 구독자가 반응해야 하는지 표를 그린다.
-
-첫 글자는 isDirty를 false에서 true로 바꾸므로 DirtyBadge가 반응한다. 두 번째 글자는 값만 바꾸고 세 상태가 모두 그대로라면 세 구독자 모두 반응하지 않는다. 실패 검증 완료는 errors를 바꾸므로 ErrorSummary가 반응한다. 제출 시작은 isSubmitting을 바꾸므로 SubmitButton이 반응한다.
-
-이 표의 목적은 렌더 횟수를 최소 숫자로 만드는 것이 아니라 화면의 의미와 알림을 맞추는 것이다. ErrorSummary가 검증 오류에 반응하지 않으면 빠르더라도 잘못된 구현이다. SubmitButton이 dirty에 반응하면 결과는 맞을 수 있지만 구독이 필요 이상으로 넓다.
-
-미니 publish와 useMiniFormState를 각각 분리해서 보면 이 표가 성립하는 조건도 두 가지다. publish가 바뀐 키를 정확히 계산해야 하고, 훅이 읽은 키를 정확히 기록해야 한다. 한쪽만 구현하면 원하는 경계를 만들 수 없다.
-
-상태 자체가 변하지 않았는데 새 객체를 만들었다는 이유만으로 바뀐 키로 처리하면 ErrorSummary가 과도하게 렌더링될 수 있다. 반대로 같은 객체를 제자리 수정한 뒤 이전 상태와 비교하면 변화가 이미 양쪽에 반영되어 차이를 놓칠 수 있다. 미니가 오류 계산에 복사본을 사용하는 이유와 깊은 비교 정책이 이곳에서 연결된다.
-
-## 구독 최적화와 계산 최적화를 분리한다
-
-어떤 키를 읽지 않았으므로 React 렌더를 건너뛴다는 것과, 그 키를 계산하지 않는다는 것은 다르다. 미니는 dirtyState를 요청받으면 전체 값을 비교하고 트리를 만든 뒤 publish에서 달라진 키를 추린다. 구독자가 없더라도 계산이 이미 수행되었을 수 있다.
-
-원본은 추적 플래그를 코어에서도 확인하여 일부 계산을 요청될 때 수행한다. 따라서 상태 프록시는 단순한 렌더 필터뿐 아니라 코어가 어떤 결과를 준비해야 하는지 알려 주는 역할도 한다. 작은 구현을 원본의 성능과 그대로 비교하면 이 차이를 놓친다.
-
-하지만 지연 계산에는 새로운 책임이 생긴다. 나중에 처음 키를 읽은 구독자가 이전 변경을 반영한 상태를 받아야 한다. 배열 연산 중 dirty 계산을 미루었다면 이후 읽기나 이벤트에서 다시 동기화해야 한다. 원본에 stale 표시와 갱신 분기가 등장하는 이유를 이런 관점에서 읽을 수 있다.
-
-실습에서 이 최적화를 생략한 것은 계산을 줄이는 일이 항상 나쁘거나 어렵기 때문이 아니다. 먼저 상태 의미와 구독 경계를 정확히 만든 뒤 필요한 비용을 측정해야 하기 때문이다. 동작 계약 없이 최적화를 먼저 적용하면 오래된 상태를 빠르게 반환하는 코드를 만들 수 있다.
-
-## 디버깅용 읽기도 관심을 남긴다
-
-렌더에서 상태를 로그로 출력하거나 디버그 패널에 여러 키를 읽으면 그 읽기도 getter를 실행할 수 있다. 개발 중 확인을 위해 errors를 읽었는데 그 결과 구독 범위가 넓어지면, 디버그 코드를 제거했을 때 렌더 패턴이 달라질 수 있다.
-
-반대로 객체 자체를 로그에 넘기는 것만으로 모든 getter가 같은 시점에 실행된다고 가정할 수는 없다. 실제 속성을 언제 읽는지에 따라 관찰 결과가 달라질 수 있다. 테스트에서는 명시적으로 특정 속성을 읽고 카운터를 비교하여 관심 등록 조건을 분명히 한다.
-
-객체 펼치기도 모든 프록시 구현에서 같은 동작이 아니다. enumerable 설정에 따라 키가 빠질 수 있고, 열거 가능한 getter라면 펼치는 순간 여러 키를 읽게 될 수 있다. 따라서 필요한 키만 직접 구조 분해하는 사용법과 전체 상태 스냅샷을 얻는 사용법을 구분한다.
-
-이 문제는 formState를 여러 단계의 helper에 넘길 때도 생긴다. helper가 편의를 위해 모든 키를 읽어 새 객체로 만들면 호출 컴포넌트가 원하지 않은 구독을 가질 수 있다. 추적이 읽기 기반이라는 사실을 이해하면 “어디서 읽었는가”가 성능 분석의 일부가 된다.
-
-## 읽기 추적의 수명은 명시적인 선택이다
-
-미니 readKeys는 control이 바뀌어도 같은 ref Set을 계속 사용할 수 있다. 새 control을 관찰할 때 이전 키 관심을 유지하는 보수적인 선택이다. 완전히 새로운 관심 집합을 원한다면 control 변경 시 기록을 초기화하는 정책을 추가해야 한다.
-
-매 렌더마다 Set을 비우면 더 정확해 보이지만, 아직 commit되지 않은 렌더에서 관심을 바꾸는 문제를 생각해야 한다. 렌더가 취소되었을 때 어떤 관심 집합이 실제 화면의 요구를 나타내는지 결정해야 한다. 일반적인 getter 추적을 제품용 외부 저장소로 키울 때 생기는 생명주기 문제다.
-
-이 부는 누적 Set을 선택하고 한계를 설명한다. 중요한 것은 누적 방식이 유일한 정답이라고 말하지 않는 것이다. 원본의 전역·지역 플래그와 재연결 스냅샷을 읽을 때도 같은 질문을 적용하면 구현의 추가 상태가 왜 필요한지 이해할 수 있다.
-
-## 상태 갱신의 원인을 추적하는 디버깅 순서
-
-errors만 읽는 컴포넌트가 이름 입력마다 렌더링된다면 먼저 부모가 다시 실행되어 자식도 실행되는지 확인한다. 자식의 지역 구독이 원인이라고 단정하지 않는다. 부모 watch나 넓은 formState 읽기가 자식 호출을 유발할 수 있다. 부모와 자식의 카운터를 나누는 이유다.
-
-부모가 그대로인데 자식이 실행된다면 event.state에 어떤 키가 들어왔는지 살핀다. errors가 실제로 바뀌었다면 정상일 수 있다. 빈 오류 객체를 매번 새 객체로 만들었지만 deepEqual에서 같게 보는지, 오류 ref의 변화가 데이터 변화처럼 비교되는지 같은 정책도 확인한다.
-
-event.state에 errors가 없는데도 실행되면 readKeys와 구독 조건을 확인한다. 읽은 키가 예상보다 넓은지, 값 알림을 상태 알림처럼 처리하고 있지는 않은지 살핀다. 미니에서는 values가 별도 필드이므로 값만 바뀐 사건이 상태 키 구독자를 직접 깨우지 않는다.
-
-마지막으로 React 상태 갱신을 예약하는 코드가 여러 곳에 있는지 본다. 하나의 훅이 상태 키 구독과 루트 watch를 모두 사용하면 서로 다른 이유로 같은 렌더를 요청할 수 있다. 배치 때문에 실행 수가 합계와 다르게 보일 수도 있으므로 콜백 수와 렌더 수를 구분한다.
-
-이 순서는 최적화를 감으로 적용하지 않게 한다. memo를 추가하기 전에 어떤 상태 소유자가 렌더를 요청했는지 찾고, 그 요청이 화면 계약상 필요한지 판단한다. 구독 시스템에서는 원인이 React 밖의 publish에 있을 수도 있다.
-
-## 키를 읽지 않는 소비자는 무엇을 받는가
-
-useMiniFormState를 호출만 하고 어떤 속성도 읽지 않으면 readKeys는 비어 있다. 구독 자체는 설치되지만 일반 상태 patch와 교집합이 없으므로 렌더를 예약하지 않는다. 훅 호출의 존재와 실제 관심 등록이 다르다는 사례다.
-
-이 소비자가 나중에 이벤트 핸들러에서 isDirty를 읽으면 그때 관심이 추가된다. 이미 지나간 상태 변화 때문에 과거 렌더를 다시 만드는 것은 아니지만 getter는 현재값을 읽는다. 화면이 해당 값을 표시하려면 다른 사건으로 렌더가 발생하거나 그 키를 렌더에서 읽는 구조가 필요하다.
-
-원본의 상태 스냅샷 모델에서는 getter가 어떤 렌더의 formState를 감쌌는지도 중요하다. 미니처럼 현재 코어를 직접 읽는 모델과 같은 시점의 값을 보장한다고 설명하지 않는다. 이 차이는 단순한 문법 선택이 아니라 읽기 일관성의 계약이다.
-
-한편 모든 키를 미리 읽어 두면 구독 누락은 줄어들 수 있지만 최적화의 이점도 사라진다. “필요한 키를 렌더에서 읽는다”는 사용 규칙이 생기는 이유다. 훅 API를 문서화할 때는 반환값의 타입뿐 아니라 읽기와 구독의 관계를 설명해야 한다.
-
-이 장의 구현은 작은 실험을 통해 그 관계를 보이기 위한 것이다. 제품용 외부 상태 라이브러리를 설계한다면 snapshot, subscribe, 동시 렌더 검사, 재연결을 함께 다뤄야 한다. 원본의 추가 분기를 읽을 때도 우리 구현보다 길다는 사실보다 어떤 시점의 일관성을 보장하려는지 질문한다.
-
-## 원본과의 차이
-
-- 읽은 상태 키를 Set에 누적하며 원본의 전역·지역 추적 플래그 전체를 구현하지 않는다.
-- 상태 변화 계산을 구독 유무에 따라 모두 지연하지 않는다.
-- 이름별 formState 필터, disabled 구독, 빈 알림의 특별 갱신 정책은 없다.
-- 반환 getter는 현재 코어를 읽는다. 원본의 렌더별 스냅샷과 재연결 계약을 대체하지 않는다.
-- 최상위 상태 키만 추적하며 중첩 errors의 읽기 경로를 자동 추적하지 않는다.
-
-## 정리와 연습
-
-읽은 키 집합과 바뀐 키 집합을 비교하면 상태 구독을 좁힐 수 있다. getter는 관심을 기록하고 subject는 변화를 전달하며 React 상태는 필요한 렌더를 예약한다. 세 역할을 분리하면 프록시라는 이름을 특별한 마법처럼 받아들이지 않고 구체적인 코드로 이해할 수 있다.
-
-1. Dirty 컴포넌트가 errors도 읽도록 바꾸고 오류 검증 이후 카운터를 비교하라. 해답 방향은 getter 접근이 구독 집합을 넓힌다는 점이다.
-2. isDirty를 읽지 않고 dirtyFields만 읽었을 때 같은 테스트가 어떤 렌더 경계를 가지는지 확인하라. 해답 방향은 boolean과 트리의 변화 패턴이 항상 같지 않다는 점이다.
-3. formState를 펼친 객체와 직접 속성 읽기를 비교하라. 해답 방향은 getter의 enumerable 설정과 읽기 추적이다.
-4. 이름별 상태 필터를 추가한다면 errors 키 필터와 어떤 순서로 적용할지 설계하라. 해답 방향은 두 독립 조건을 모두 만족해야 한다는 것이다.
+제가 이 코드에서 배운 점은 상태를 읽는 행위도 API가 될 수 있다는 것입니다. 별도 구독 목록을 적지 않아도 읽기와 관심을 연결할 수 있지만, 그만큼 어디서 읽는지가 중요해집니다. 다음 장에서는 상태 키가 아니라 값의 이름을 구독하겠습니다. watch와 useWatch가 같은 값을 보면서도 다른 컴포넌트를 갱신하는 이유를 살펴보겠습니다.

@@ -1,174 +1,283 @@
-# 8장. Zod의 결과를 폼의 계약으로 번역한다
+# 8장. Zod가 만든 값을 누가 제출할까요
 
-이 장의 질문은 “폼이 Zod를 직접 알지 않으면서도 Zod의 검증과 변환 결과를 사용할 수 있는가”다. 리졸버(resolver)는 검증 라이브러리의 결과를 폼이 이해하는 값과 오류로 바꾸는 어댑터(adapter)다. 이 장에서는 Zod 4.6.7용 작은 리졸버를 만들고, 설치된 `@hookform/resolvers` 6.0.0의 `zodResolver`와 공통 동작 및 차이를 비교한다.
+입력창에는 공백이 붙은 이름이 남아 있는데 제출 콜백에는 공백이 제거된 이름이 들어옵니다. 숫자처럼 생긴 문자열을 입력했지만 제출 결과는 숫자일 수도 있습니다. 그렇다면 폼의 값은 어느 쪽일까요? 저는 resolver를 단순히 오류를 만드는 함수로 이해했을 때 이 차이를 놓쳤습니다. 실제 계약에는 오류뿐 아니라 성공했을 때 사용할 값도 들어 있습니다.
 
-## 내장 규칙을 계속 늘리는 것의 한계
+이 장에서는 React Hook Form의 resolver 타입과 호출 지점을 먼저 읽습니다. 그다음 설치된 `@hookform/resolvers` 6.0.0의 `zod/src/zod.ts`를 따라 Zod 4.6.7의 결과가 어떻게 번역되는지 확인합니다. 별도의 작은 resolver를 만들지 않고 실제 `zodResolver`를 실행해 입력과 출력, 실패 경로의 차이를 확인하겠습니다.
 
-필드 하나의 최소 길이나 필수 여부는 register 옵션에 적기 쉽다. 그러나 여러 필드를 함께 검사하거나, 입력 문자열을 정규화한 출력 타입으로 바꾸거나, 폼 밖에서도 같은 데이터 검증을 재사용하려면 스키마(schema)가 유용하다. 이때 폼 코어 안에 Zod의 모든 issue 형태를 직접 처리하도록 넣으면 코어가 특정 라이브러리에 묶인다.
+## 폼이 원하는 것은 ZodError가 아닙니다
 
-다른 검증 라이브러리를 쓰면 오류 코드와 경로 표현, 비동기 API가 달라질 수 있다. 폼이 원하는 것은 특정 오류 클래스가 아니라 “어느 경로에 어떤 오류가 있는지”와 “성공 시 어떤 값을 제출할지”다. 이 공통 계약을 먼저 정하면 각 라이브러리는 그 계약으로 번역하는 함수 하나로 연결할 수 있다.
-
-검증 결과를 boolean만 반환하게 만들면 변환된 값을 전달할 자리가 없다. 예를 들어 공백이 있는 이름을 trim했다면 성공 콜백에는 정리된 값이 필요할 수 있다. 동시에 입력창에 사용자가 입력한 원래 문자열을 유지하고 싶을 수도 있다. 입력값과 제출 출력값을 분리해야 한다.
-
-## 원본의 반환 타입을 읽는다
-
-원본 [`src/types/resolvers.ts` L10-L23](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/resolvers.ts#L10-L23)는 성공과 실패를 두 타입으로 나눈다. 성공에는 변환된 values와 빈 errors가 있고, 실패에는 빈 values와 필드 errors가 있다. 폼 입력 타입과 변환 출력 타입을 별도 제네릭으로 가진다는 점이 중요하다.
-
-같은 파일 [`L25-L42`](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/resolvers.ts#L25-L42)를 보면 resolver는 values, context, options를 받으며 동기 결과 또는 프로미스를 반환할 수 있다. context는 스키마 외의 추가 정보를 전달하는 통로이고, options에는 검증 대상 이름과 등록 정보, criteriaMode, native validation 여부가 들어간다.
-
-미니 리졸버는 계약을 줄인다. 입력과 출력은 객체형 `Record<string, unknown>`이며 context와 options를 받지 않는다. 항상 프로미스를 반환한다. 이 축소로 원본의 모든 타입 추론을 재현할 수는 없지만, 코어와 외부 검증기의 경계를 명확히 보여 줄 수 있다.
-
-`labs/02-react-hook-form/mini/resolver.ts`
+폼 코어는 스키마가 어떤 라이브러리로 만들어졌는지 몰라도 동작해야 합니다. 필요한 정보는 성공했을 때 제출할 값과 실패했을 때 어떤 필드에 오류가 있는지입니다. Zod의 issue 배열이나 오류 클래스가 코어 전체로 퍼지면 다른 검증 라이브러리를 연결할 때마다 코어를 바꾸어야 합니다. **어댑터(adapter)**가 그 번역을 맡는 이유입니다.
 
 ```ts
-export type ResolverResult = { values: Record<string, unknown>; errors: Record<string, unknown> }
-export type MiniResolver = (values: Record<string, unknown>) => Promise<ResolverResult>
+// =======================
+// 예제 8.1: 성공과 실패를 나누는 resolver 결과 (src/types/resolvers.ts 10~23행)
+// =======================
+export type ResolverSuccess<TTransformedValues> = {
+  values: TTransformedValues;
+  errors: Record<string, never>;
+};
+
+export type ResolverError<TFieldValues extends FieldValues = FieldValues> = {
+  values: Record<string, never>;
+  errors: FieldErrors<TFieldValues>;
+};
+
+export type ResolverResult<
+  TFieldValues extends FieldValues = FieldValues,
+  TTransformedValues = TFieldValues,
+> = ResolverSuccess<TTransformedValues> | ResolverError<TFieldValues>;
 ```
 
-성공과 실패를 타입 수준의 배타적 유니온으로까지 나누지는 않았다. 대신 구현은 성공에서 errors를 비우고 실패에서 values를 비운다. 타입을 더 엄격하게 만들고 싶다면 원본처럼 두 결과를 나누는 것이 다음 확장 방향이다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/resolvers.ts#L10-L23)
 
-## 첫 구현: parse와 오류 매핑
+성공 결과는 변환된 값과 빈 오류 객체를 갖습니다. 실패 결과는 빈 값 객체와 필드 오류를 갖습니다. 불리언 하나만 반환했다면 스키마가 정규화한 출력값을 전달할 자리가 없었을 것입니다. 입력 타입 `TFieldValues`와 출력 타입 `TTransformedValues`를 나누는 것도 이 계약에서 출발합니다.
 
-Zod의 `safeParseAsync`를 사용하면 성공 결과와 검증 실패 결과를 분기할 수 있다. 성공이면 파싱된 data를 values로 돌려준다. 실패이면 issues를 순회하여 path를 점 문자열로 바꾸고 type과 message를 errors 트리에 넣는다.
+이 타입은 성공 여부를 `success`라는 별도 태그로 전달하지 않습니다. 코어는 오류 객체가 비어 있는지 검사해 성공 경로를 선택합니다. 따라서 resolver를 직접 작성한다면 성공인데 오류를 남기거나 실패인데 오류를 빈 객체로 반환하지 않아야 합니다. 구조가 단순할수록 각 필드의 의미가 중요해집니다.
 
-`labs/02-react-hook-form/mini/resolver.ts`
+실패의 `values: {}`는 검증되지 않은 입력을 성공 출력처럼 사용하지 않게 하는 경계입니다. 코어의 현재 입력값 자체를 지운다는 뜻은 아닙니다. 사용자는 실패한 입력을 화면에서 고쳐야 하므로 입력 저장소는 별도로 남아 있습니다. resolver 결과와 폼의 현재값을 같은 객체로 생각하면 이 부분을 오해하기 쉽습니다.
+
+## 이름과 값의 범위는 일치하지 않을 수 있습니다
 
 ```ts
-export function miniZodResolver(schema: z.ZodType<Record<string, unknown>>): MiniResolver {
-  return async (values) => {
-    const result = await schema.safeParseAsync(values)
-    if (result.success) { return { values: result.data, errors: {} } }
-    const errors: Record<string, unknown> = {}
-    for (const issue of result.error.issues) {
-      const path = issue.path.join('.') || 'root'
-      if (!get(errors, path)) {
-        set(errors, path, { type: issue.code, message: issue.message })
-      }
-    }
-    return { values: {}, errors }
-  }
+// =======================
+// 예제 8.2: resolver 호출의 세 인자 (src/types/resolvers.ts 25~42행)
+// =======================
+export interface ResolverOptions<TFieldValues extends FieldValues> {
+  criteriaMode?: CriteriaMode;
+  fields: Record<InternalFieldName, Field['_f']>;
+  names?: FieldName<TFieldValues>[];
+  shouldUseNativeValidation: boolean | undefined;
 }
+
+export type Resolver<
+  TFieldValues extends FieldValues = FieldValues,
+  TContext = any,
+  TTransformedValues = TFieldValues,
+> = (
+  values: TFieldValues,
+  context: TContext | undefined,
+  options: ResolverOptions<TFieldValues>,
+) =>
+  | Promise<ResolverResult<TFieldValues, TTransformedValues>>
+  | ResolverResult<TFieldValues, TTransformedValues>;
 ```
 
-`get`과 `set`은 3장에서 만든 함수다. issue 경로가 `['users', 0, 'name']`이면 `users.0.name`으로 바뀌고, set은 중간에 배열과 객체를 만든다. 리졸버를 새로 만들면서 별도의 중첩 경로 해석기를 만들지 않는다. 같은 주소 체계를 사용해야 코어와 오류 화면이 같은 필드를 가리킨다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/resolvers.ts#L25-L42)
 
-이미 해당 경로에 오류가 있으면 뒤 issue를 넣지 않는다. 이것이 미니 구현의 첫 오류 정책이다. 전체 오류 수집, 같은 코드의 여러 메시지 누적, union 분기 선택은 아직 없다. 간단한 스키마에서 같은 결과가 나왔다고 공식 리졸버를 대체할 수 있다고 말하지 않는다.
+resolver는 전체 값, context, options를 받습니다. options에는 criteriaMode, 필드 메타데이터, 이름 목록, 네이티브 검증 여부가 있습니다. 이름 목록이 있으니 그 필드의 값만 전달될 것 같지만, 첫 인자는 여전히 전체 폼 값입니다. 다른 필드와 관계를 가진 스키마를 검사하려면 전체 값이 필요할 수 있습니다.
 
-빈 issue path는 `root`에 둔다. 객체 전체의 관계 검증 오류처럼 특정 필드에 속하지 않는 오류를 둘 자리다. 이 이름은 미니가 정한 정책이다. 공식 리졸버의 모든 빈 경로 출력과 같다는 주장은 하지 않는다. 특히 공식 Zod union 사례에는 빈 문자열 경로가 남는 테스트도 있으므로 이 차이를 분명히 한다.
+context는 코어가 제공하는 확장 입력입니다. 현재 locale이나 외부 조건 등을 사용하는 사용자 resolver가 필요로 할 수 있습니다. 하지만 설치된 `zodResolver`의 반환 함수는 두 번째 인자를 `_`로 받으며 스키마 parse 호출에 자동으로 넘기지 않습니다. RHF의 context 계약과 Zod parse 옵션을 같은 기능으로 생각해서는 안 됩니다.
 
-## getResolverOptions가 등록 정보를 모으는 이유
+`schemaOptions`는 `zodResolver(schema, schemaOptions, resolverOptions)`를 만들 때 전달하는 별도 인자입니다. 코어가 매 호출에서 건네는 context와 위치도 수명도 다릅니다. “context를 넘겼는데 Zod에서 보이지 않습니다”라는 문제는 두 경계를 구분하면 원인을 좁힐 수 있습니다.
 
-원본 [`src/logic/getResolverOptions.ts` L12-L32](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getResolverOptions.ts#L12-L32)는 대상 이름 목록을 순회하여 `_fields`에서 `_f`를 꺼내 새 fields 트리에 넣는다. 마지막에는 criteriaMode, names, fields, shouldUseNativeValidation을 묶어 반환한다.
+또한 resolver는 동기 결과나 프로미스 결과를 모두 반환할 수 있습니다. 코어는 `await`로 두 경우를 같은 흐름에서 처리합니다. 설치된 zodResolver의 반환 함수는 async 함수이므로 sync 옵션을 사용해도 resolver 호출 결과를 기다리는 계약은 남습니다. sync는 내부에서 어느 parse 메서드를 선택할지에 관한 옵션입니다.
 
-단순히 스키마 검증만 실행한다면 ref가 필요 없을 것처럼 보인다. 하지만 오류를 실제 입력과 연결하거나 native validation을 적용하려면 등록 정보가 필요하다. 배열의 루트 오류와 원소 오류를 구분할 때도 이름 목록이 도움이 된다. 따라서 리졸버의 책임은 `schema.parse(values)` 호출보다 넓다.
+## getResolverOptions가 등록 정보를 추립니다
 
-미니 코어는 resolver에 values 스냅샷만 전달한다. `trigger(name)`은 9장에서 만드는 lookupError로 부모 경로와 배열 root까지 올라가 오류를 찾는다. 다만 등록된 필드 트리를 받지 않으므로 원본의 탐색 중단 경계까지 재현하지 않는다. 부모 객체에 걸린 오류를 자식 입력에 연결하는 원본의 schemaErrorLookup 흐름과 이 차이를 9장에서 자세히 읽는다.
+```ts
+// =======================
+// 예제 8.3: 이번 검증에 필요한 필드 메타데이터 구성 (src/logic/getResolverOptions.ts 12~32행)
+// =======================
+export default <TFieldValues extends FieldValues>(
+  fieldsNames: Set<InternalFieldName> | InternalFieldName[],
+  _fields: FieldRefs,
+  criteriaMode?: CriteriaMode,
+  shouldUseNativeValidation?: boolean | undefined,
+) => {
+  const fields: Record<InternalFieldName, Field['_f']> = {};
 
-## 공식 zodResolver와 비교한다
+  for (const name of fieldsNames) {
+    const field: Field = get(_fields, name);
 
-비교 대상은 설치된 `node_modules/@hookform/resolvers/zod/src/zod.ts`다. 이 파일의 `parseZod4Issues`와 Zod 4 분기를 직접 읽고 테스트한다. 버전이 고정되지 않은 예제를 기억으로 가져오지 않는다.
+    field && set(fields, name, field._f);
+  }
 
-공식 구현은 스키마의 Zod 4 표식을 먼저 확인한다. Zod 4 스키마에도 `_def`가 있으므로 Zod 3 판정을 먼저 하면 잘못 분류할 수 있기 때문이다. 이어 스키마 자체의 `parse` 또는 `parseAsync` 메서드를 호출한다. 기본은 async이고 `resolverOptions.mode === 'sync'`일 때 동기 메서드를 선택한다.
+  return {
+    criteriaMode,
+    names: [...fieldsNames] as FieldName<TFieldValues>[],
+    fields,
+    shouldUseNativeValidation,
+  };
+};
+```
 
-공식 구현이 스키마의 메서드를 호출하는 이유는 설치된 소스 주석과 테스트에도 나타난다. 번들러에서 서로 다른 Zod 모듈 인스턴스가 생길 수 있으므로, 스키마를 만든 인스턴스의 설정을 따르는 것이 중요하다. 미니 구현도 전달받은 스키마의 `safeParseAsync`를 호출한다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getResolverOptions.ts#L12-L32)
 
-공식 리졸버의 `raw: true`는 성공했을 때 파싱된 결과 대신 입력의 얕은 복사본을 반환하는 선택이다. 검증을 하지 않는 옵션이 아니다. 파싱은 수행하지만 제출할 출력만 원래 입력으로 고른다. `resolver.test.ts`는 trim 스키마에 공백 있는 이름을 넣고 raw 옵션에서 공백이 유지되는지 확인한다.
+이 함수는 대상 이름을 순회하고 `_fields`에서 등록 정보를 읽어 `_f`를 새 트리에 넣습니다. 이름 목록 자체도 배열로 복사해 반환합니다. 폼의 모든 내부 구조를 외부 어댑터에 그대로 넘기지 않고, 오류와 실제 입력을 연결하는 데 필요한 메타데이터를 추립니다.
 
-criteriaMode가 all이고 native validation을 쓰지 않는 경우 공식 구현은 여러 issue를 types에 모은다. 같은 오류 코드가 반복되면 메시지 배열로 누적하는 경로도 있다. 미니는 첫 오류만 남기므로 이런 결과를 제공하지 않는다. 테스트에서 공식 결과의 `too_small`과 `invalid_format`을 확인하여 차이를 실행 가능한 사례로 남긴다.
+왜 값만 넘기면 안 될까요? 스키마는 어느 경로가 실패했는지 알 수 있지만, 그 경로의 DOM ref를 알지는 못합니다. 오류 포커스와 네이티브 유효성 표시에는 등록된 입력이 필요합니다. `fields`는 스키마의 데이터 세계와 화면의 입력 세계를 연결하는 보조 정보입니다.
 
-## union과 배열 오류는 단순 join만으로 끝나지 않는다
+대상 이름이 중첩되어 있으면 `set`으로 같은 구조의 트리를 만듭니다. 원본 `getResolverOptions.test.ts`는 `test.sub`와 평면 이름을 함께 넣어 이 결과를 확인합니다. 이름은 문자열 목록이지만 메타데이터 조회에는 다시 경로 규칙이 사용됩니다. 3장의 작은 유틸리티가 외부 검증 경계에서도 공통 언어가 됩니다.
 
-Zod union 오류에는 여러 분기의 issue가 들어 있다. 설치된 공식 구현은 무조건 첫 분기의 첫 오류를 고르지 않고, issue 수가 가장 적은 분기를 대표 후보로 선택하는 코드가 있다. 이후 각 분기의 issue를 순회 대상에 추가하고 경로를 조합한다.
+등록되지 않은 이름이면 해당 메타데이터는 없을 수 있습니다. 스키마 오류가 반드시 포커스 가능한 입력과 일대일 대응하는 것은 아닙니다. 객체 전체에 대한 오류나 숨겨진 필드의 오류도 있을 수 있습니다. 어댑터는 오류를 만들 수 있지만 없는 DOM까지 만들어 주지는 않습니다.
 
-미니 구현은 union의 세부 구조를 펼치지 않는다. issue의 code와 message를 그대로 첫 오류로 저장한다. 이 단순화는 일부 메시지의 구체성을 잃는다. “첫 오류”라는 표현도 어떤 수준의 첫 오류인지 정의해야 한다. 최상위 issue의 첫 항목인지, 선택된 union 분기의 첫 항목인지가 다르다.
+## 코어는 전체 값을 resolver에 건넵니다
 
-배열에는 두 종류의 오류가 동시에 있을 수 있다. `users.0.name`의 이름이 비어 있고, 동시에 users 배열의 최소 길이도 부족할 수 있다. 공식 리졸버는 중첩 오류 변환 단계에서 배열 자체 오류를 root와 연결할 수 있다. 실습은 names에 `users.0.name`을 전달하고 원소 오류와 `users.root`가 함께 존재하는지 검사한다.
+```ts
+// =======================
+// 예제 8.4: 검증 중 표시와 실제 resolver 실행 (src/logic/createFormControl.ts 711~723행)
+// =======================
+  const _runSchema = async (name?: InternalFieldName[]) => {
+    _updateIsValidating(name, true);
+    return await _options.resolver!(
+      _formValues as TFieldValues,
+      _options.context,
+      getResolverOptions(
+        name || _names.mount,
+        _fields,
+        _options.criteriaMode,
+        _options.shouldUseNativeValidation,
+      ),
+    );
+  };
+```
 
-미니의 단순 get/set 방식은 부모 경로와 자식 경로에 오류가 겹칠 때 모든 정보를 보존하지 않는다. 따라서 배열 전체 규칙을 가진 복잡한 폼에서는 공식 리졸버의 결과를 사용하는 것이 맞다. 이 장의 목표는 경계 계약을 이해하는 것이며, 축소한 오류 매핑의 한계를 감추는 것이 아니다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/createFormControl.ts#L711-L723)
 
-## 비동기 검증을 결정적으로 실험한다
+`_runSchema`는 검증 중 상태를 먼저 갱신한 뒤 resolver를 호출합니다. 이름 인자가 있으면 그 이름들을 options에 넣고, 없으면 마운트된 이름 집합을 사용합니다. 그러나 값 인자는 항상 `_formValues`입니다. 부분 검증 요청과 전체 데이터 전달이 동시에 성립하는 구조입니다.
 
-사용자 이름의 사용 가능 여부를 서버에서 확인한다고 가정해 보자. 테스트에서 실제 서버나 타이머를 사용할 필요는 없다. 완료 시점을 테스트가 제어하는 프로미스를 만들고, Zod refine이 그 프로미스를 반환하도록 한다. 미니와 공식 리졸버를 같은 입력으로 시작한 뒤 한 번 resolve하면 두 결과를 비교할 수 있다.
+이것은 부분 검증이면 스키마 계산 비용도 항상 그 필드 하나로 줄어든다는 보장이 없다는 뜻입니다. 설치된 zodResolver는 options.names에 따라 스키마를 잘라 실행하지 않고 전체 schema의 parse 메서드를 호출합니다. 코어가 적용할 오류 범위를 좁히는 것과 어댑터가 계산할 규칙 범위를 좁히는 것은 다른 일입니다.
 
-`resolver.test.ts`의 async refinement 테스트는 이름을 trim하는 transform도 함께 둔다. 프로미스가 true로 완료되면 두 리졸버가 `{ name: 'Ada' }`를 돌려주는지 확인한다. 이어 미니 코어의 handleSubmit을 실행하여 성공 콜백도 정리된 값을 받는지 검사한다.
+이 차이는 필드 사이의 관계를 검증할 때 도움이 됩니다. 비밀번호와 확인값, 시작일과 종료일처럼 두 값이 함께 필요할 수 있습니다. 반대로 큰 스키마에 비싼 비동기 검사가 많다면 이름 하나의 change에서도 어떤 작업이 실행되는지 실제 어댑터를 확인해야 합니다. API의 이름 범위만으로 비용을 추측하면 안 됩니다.
 
-여기서 코어의 현재값은 여전히 `{ name: ' Ada ' }`다. 제출 결과가 정규화되었다고 사용자가 입력한 문자열을 자동으로 덮어쓰지 않는다. 파싱 출력과 입력 저장소를 분리한 설계가 실제 테스트로 드러난다. 제출 성공 후 화면도 정규화하려면 성공 콜백에서 reset하는 등의 명시적인 정책을 정할 수 있다.
+검증 중 상태도 관심이 있을 때 추적하는 조건을 거칩니다. resolver가 프로미스를 반환한다는 사실과 화면에 `isValidating`이 표시된다는 사실 사이에는 구독이 있습니다. 실습에서 비동기 순서를 확인할 때는 필요한 상태를 먼저 구독하고, 검증 함수가 반환하는 프로미스를 직접 제어해야 합니다.
 
-safeParseAsync가 검증 실패를 결과로 반환한다고 해서 모든 예외가 결과로 바뀌는 것은 아니다. 사용자 refinement 내부에서 프로그래밍 오류나 별도 예외가 발생할 수 있다. 미니는 그런 예외를 임의의 required 오류로 바꾸지 않는다. 검증 실패와 실행 실패를 구분해야 문제의 원인을 숨기지 않는다.
+## 설치된 zodResolver는 Zod 4를 먼저 알아봅니다
 
-## 늦은 결과가 새 입력을 덮지 못하게 한다
+설치된 파일의 첫 부분에는 Zod 3과 Zod 4를 구분하는 함수가 있습니다. Zod 4 스키마의 `_zod` 표시를 먼저 확인합니다. 주석은 Zod 4에도 객체 형태의 `_def`가 있으므로 Zod 3 판별을 먼저 하면 잘못 분류될 수 있다고 설명합니다. 비슷한 내부 모양이 겹칠 때 판별 순서가 중요해지는 사례입니다.
 
-비동기 결과의 위험은 오래 걸린다는 사실보다 순서가 뒤집힐 수 있다는 사실이다. `old` 값을 검증한 요청이 먼저 시작하고, `new` 값을 검증한 요청이 먼저 끝날 수 있다. 두 결과를 도착 순서대로 errors에 쓰면 최종 화면에 old의 오류가 남는다.
+이 장은 Zod 4.6.7을 실행하므로 Zod 4 분기를 따라갑니다. Zod 3 호환 타입과 다른 버전용 분기를 모두 우리 실습 모델로 일반화하지 않습니다. 같은 zodResolver 이름이라도 설치 버전에 따라 내부 오류 처리와 parse 호출 방식이 달라질 수 있으므로, 패키지에 들어 있는 소스를 기준으로 읽습니다.
 
-미니 코어는 검증 시작 시 값 revision과 실행 번호를 저장한다. 완료 시 두 번호가 여전히 같은지 확인하고, 아니면 stale 결과로 돌려준다. 새 입력이 들어왔거나 새 검증이 시작되었거나 reset이 실행되면 이전 결과는 적용하지 않는다.
+Zod 타입 import는 type-only입니다. 주석은 오래된 Zod 설치에서 존재하지 않는 하위 경로를 런타임 import하면 해석 자체가 실패할 수 있다는 이유를 설명합니다. 타입 정보가 필요하다는 사실과 실행 시 그 모듈을 로드해야 한다는 사실은 다릅니다. 어댑터 패키지는 여러 소비 환경을 지원하므로 이 구분이 실행 호환성에 영향을 줍니다.
 
-원본 [`src/logic/createFormControl.ts` L1371-L1450](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/createFormControl.ts#L1371-L1450)에서는 reset 호출 번호와 필드값의 일치 여부를 검사하는 경로를 볼 수 있다. 원본의 동시성 정책을 “항상 마지막 요청만 이긴다” 한 문장으로 단순화하지 않는다. 검증 종류와 값 변화, 필드 범위에 따라 확인하는 조건이 있다.
+이 내용을 읽고 애플리케이션에서 Zod의 내부 표시를 직접 검사하는 코드를 늘릴 필요는 없습니다. 그 책임은 어댑터에 모여 있습니다. 우리는 공개 `zodResolver`를 사용하고, 이 내부 분기가 왜 있는지 이해하면 됩니다. 내부 지식을 얻는 목적은 내부 API 의존을 늘리는 것이 아니라 경계를 더 정확히 사용하는 것입니다.
 
-미니의 전체 실행 번호는 구현하기 쉽지만 서로 다른 필드의 병렬 검증도 마지막 실행 기준으로 버릴 수 있다. 필드별 독립성을 원하면 실행 번호를 이름별로 관리하거나 결과 병합 계약을 더 세밀하게 설계해야 한다. 이 부에서는 전체 폼 검증과 단일 필드 순차 검증을 학습 계약으로 삼고 그 한계를 명시한다.
+## parse는 스키마 자신의 메서드로 호출합니다
 
-## 입력과 출력의 소유권을 끝까지 추적한다
+Zod 4 분기에서는 전달받은 스키마의 `parse` 또는 `parseAsync`를 호출합니다. 기본은 비동기 메서드이고 `mode: 'sync'`면 동기 메서드를 선택합니다. 스키마 객체 자신에게 붙은 메서드를 사용한다는 점이 설치 버전의 주석에서 강조됩니다.
 
-공백 있는 이름을 입력한 폼에서 세 값을 따로 기록해 보자. DOM이 보여 주는 문자열, 코어 values에 저장한 문자열, 리졸버가 반환한 문자열이다. 이 셋이 우연히 같을 때는 설계 차이가 드러나지 않지만 transform을 추가하면 역할이 분명해진다.
+주석의 이유는 모듈 인스턴스입니다. 번들러가 `zod`와 `zod/v4/core`를 서로 다른 인스턴스로 해석하면, 독립적으로 import한 parse 함수가 애플리케이션에서 설정한 locale이나 전역 구성을 보지 못할 수 있습니다. 스키마 자신의 메서드를 호출하면 그 스키마를 만든 인스턴스의 설정과 연결됩니다. 같은 라이브러리 이름이어도 실제 객체의 출처가 중요합니다.
 
-미니의 일반 텍스트 등록에서는 DOM과 코어 값이 같은 문자열로 움직인다. 리졸버가 trim을 수행하면 성공 출력만 공백이 제거된다. handleSubmit은 그 출력으로 성공 콜백을 호출한다. getValues가 여전히 원래 입력을 반환하는 것은 실패가 아니라 입력 저장소를 자동으로 변경하지 않는 정책이다.
+우리는 이 주석을 보고 번들러를 바꾸거나 우회 코드를 추가하지 않습니다. 어댑터가 이미 선택한 호출 방식을 이해합니다. 일반적으로도 외부 객체와 작업 함수를 따로 공급받는 설계보다 객체 자신이 가진 작업 경계를 이용할 때 인스턴스 불일치를 줄일 수 있다는 원리를 읽을 수 있습니다.
 
-성공 콜백에서 서버에 보낼 값은 파싱 출력으로 정하고, 저장 성공 후 화면의 기준값을 정리하려면 그 결과를 reset에 전달할 수 있다. 검증 성공과 저장 성공 사이에는 서버 실패가 있을 수 있으므로, 검증을 통과했다는 이유만으로 사용자의 편집 기준을 바꾸는 것은 별도 결정이다.
+sync 옵션은 비동기 refinement를 동기로 바꾸어 주는 기능이 아닙니다. 스키마가 비동기 작업을 요구한다면 동기 parse 경로에서 실행 실패가 날 수 있습니다. 이 오류가 모든 경우에 필드 오류로 변환되는 것도 아닙니다. 다음 catch 분기의 역할을 함께 읽어야 합니다.
 
-raw 옵션은 이 흐름의 출력 선택을 바꾸지만 스키마 검증을 생략하지 않는다. 스키마가 데이터를 허용한 뒤, 제출 콜백에는 원래 입력을 보낼지 변환 출력을 보낼지 고르는 것이다. 이 차이를 이해하면 숫자 coercion과 문자열 편집값을 함께 다루는 화면의 타입도 더 정확히 설계할 수 있다.
+## 성공 출력은 입력값과 다를 수 있습니다
 
-## 부분 검증이라고 부분 스키마만 실행되는 것은 아니다
+parse가 성공하면 resolver는 `errors: {}`와 parse 결과를 반환합니다. trim, transform, 기본값 적용처럼 스키마가 수행한 작업의 결과가 여기에 들어갑니다. 입력이 문자열이고 출력이 숫자라면 타입도 달라질 수 있습니다. 폼 훅의 세 번째 제네릭 인자가 출력 타입을 표현하는 이유입니다.
 
-사용자가 `user.name`을 수정했다고 해서 외부 스키마가 그 문자열 하나만 검증할 수 있는 것은 아니다. 스키마는 user 전체나 다른 필드와의 관계를 검사할 수 있다. 원본 resolver 옵션의 names는 호출 의도를 전달하지만 모든 스키마 엔진이 그 이름만 평가하도록 자동 분리되는 보장은 아니다.
+하지만 resolver가 출력값을 반환했다고 코어의 현재 입력값을 자동으로 그 출력으로 덮어쓰지는 않습니다. 검증 중 사용자가 편집하는 값과 제출할 결과는 다른 저장 경로를 갖습니다. 이름을 trim한 결과를 제출하면서도 입력창에서는 사용자가 작성한 원문을 유지할 수 있는 것입니다. 화면의 값과 서버로 보낼 값이 반드시 같아야 한다는 가정을 내려놓아야 합니다.
 
-미니 trigger(name)도 전체 values 스냅샷을 resolver에 전달한다. 그런 다음 결과 중 해당 이름과 관련된 오류를 현재 errors에 반영한다. 평가 범위와 상태 반영 범위를 구분하는 것이다. 부분 검증이 전체 실행보다 반드시 저렴하다고 단정할 수 없는 이유다.
+```ts
+// =======================
+// 예제 8.5: 제출에 resolver 출력값을 사용하는 부분 (src/logic/createFormControl.ts 1979~1990행)
+// =======================
+      if (_options.resolver) {
+        const resetCallId = _resetCallId;
+        const { errors, values } = await _runSchema();
 
-이 설계에서는 부모 오류가 중요해진다. 자식 입력을 고쳤지만 스키마 결과가 부모 객체의 type 오류로 나타날 수 있다. 정확한 자식 경로만 복사하면 관련 오류를 놓치고, 전체 errors를 무조건 덮으면 다른 필드의 표시 정책에 영향을 줄 수 있다. 9장의 lookupError가 이 중간 연결을 담당한다.
+        if (resetCallId !== _resetCallId) {
+          return;
+        }
 
-교차 필드 검증에서는 어떤 입력 변경이 어떤 오류를 갱신해야 하는지도 정해야 한다. 값을 읽는 의존성과 검증 재실행의 의존성은 같지 않다. 최소 구현에 의존성 그래프를 추가하지 않은 이유는 이 정책을 자동으로 추정하지 않기 위해서다.
+        _updateIsValidating();
+        Object.keys(delayErrorCallbacks).forEach(cancelDelayedError);
+        _formState.errors = errors;
+        fieldValues = cloneObject(values);
+```
 
-## 리졸버 비교 테스트에서 제거하지 말아야 할 차이
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/createFormControl.ts#L1979-L1990)
 
-공식 오류에는 ref가 있고 미니에는 없을 수 있다. 이를 비교하려고 모든 차이를 무조건 삭제하는 정규화 함수를 만들면 중요한 차이까지 감출 수 있다. 테스트에서는 공통 계약인 type, message, 중첩 위치를 명시적으로 비교하고, ref가 없는 이유를 별도로 설명한다.
+`handleSubmit`은 resolver가 돌려준 `values`를 복제해 제출용 `fieldValues`로 사용합니다. `_formValues = values`라는 대입은 없습니다. 이 몇 줄이 입력과 출력의 분리를 가장 분명하게 보여 줍니다. 실습은 성공 콜백에 숫자가 들어왔는지와 `getValues`에서는 원래 문자열이 남는지를 함께 확인합니다.
 
-반대로 성공 values는 변환의 핵심 결과이므로 대충 부분 일치만 확인하면 안 된다. trim 결과와 원래 입력이 구분되는지 정확하게 비교해야 한다. 빈 errors도 함께 확인해야 성공값과 오류가 동시에 반환되는 잘못된 어댑터를 발견할 수 있다.
+여기에도 reset 번호 검사가 있습니다. 제출 검증을 기다리는 동안 폼이 초기화됐다면 이전 결과로 성공 콜백을 계속 실행하지 않도록 돌아갑니다. 어댑터의 성공은 데이터 규칙의 성공이고, 그 결과를 지금 제출해도 되는지는 코어의 상태 수명이 결정합니다. 서로 다른 두 성공 조건이 연결되어 있습니다.
 
-배열 root와 union은 일부러 공식 구현만 검사하는 사례를 둔다. 모든 테스트를 미니와 같게 만드는 것이 목표가 아니다. 미니가 지원하지 않는 동작도 실제 원본에서 어떻게 나타나는지 실행하여 한계의 근거를 남기는 것이다.
+## raw는 검증을 끄는 옵션이 아닙니다
 
-비동기 비교에서는 두 리졸버가 같은 완료 신호를 기다리게 한다. 한쪽에만 다른 mock을 넣으면 실제 파싱 경로가 다른데도 결과가 같아 보일 수 있다. 전달한 스키마가 실제로 실행되고, refine의 프로미스가 완료된 뒤 결과가 나오는 경계를 유지한다.
+`raw: true`이면 성공 시 parse 결과 대신 원래 입력값을 얕게 복사해 반환합니다. 그러나 그 선택은 parse를 실행한 뒤에 있습니다. 즉 스키마 검증은 여전히 수행되고, 실패하면 같은 오류 변환 경로로 갑니다. raw를 검증 우회 기능이라고 생각하면 잘못된 데이터를 제출할 수 있다고 오해하게 됩니다.
 
-## 오류 경로의 예약 이름을 정한다
+이 옵션은 출력 계약을 선택합니다. 스키마로 유효성은 확인하되 폼에서 수집한 원래 값을 성공 콜백에 넘기고 싶은 경우입니다. transform이 있는 스키마에서도 parse 결과를 버리고 입력 형태를 돌려줄 수 있으므로, 타입 역시 입력을 반환하는 오버로드로 달라집니다. 런타임 옵션과 제네릭 출력이 연결되어 있습니다.
 
-미니는 빈 issue path를 root로 바꾼다. 이 선택은 화면에 폼 전체 오류를 보여 줄 자리를 제공하지만, 실제 데이터에 root라는 필드가 있다면 이름 충돌을 생각해야 한다. 배열 전체 오류의 root와 폼 전체 오류의 root도 위치에 따라 다른 의미를 가진다.
+얕은 복사라는 점도 정확히 읽어야 합니다. `Object.assign({}, values)`는 최상위 객체를 새로 만들지만 중첩 값까지 모두 새로 만들지는 않습니다. 이것을 깊은 불변 스냅샷이라고 설명하지 않습니다. 제출 경계에서 코어가 다시 복제하는 것과 어댑터 자체의 raw 반환 동작을 구분합니다.
 
-공식 리졸버와 코어는 이러한 오류 구조를 여러 조건과 함께 다룬다. 작은 어댑터를 만들 때도 “빈 경로면 그냥 첫 필드에 붙인다”처럼 숨은 규칙을 만들기보다 예약 위치를 명시하고 테스트하는 편이 좋다. 미니는 일반적인 필드 이름과 정해진 root 정책을 사용하며 임의의 모든 스키마 이름을 지원한다고 주장하지 않는다.
+실습은 같은 trim·숫자 변환 스키마를 일반 모드와 raw 모드로 각각 실행합니다. 일반 모드는 정리된 출력, raw 모드는 원래 입력을 반환해야 합니다. 그리고 잘못된 입력을 raw 모드에 넣어도 오류가 생기는지 검사합니다. 출력 선택과 검증 수행이 별개임을 한 쌍의 사례로 확인할 수 있습니다.
 
-Zod issue의 path는 문자열과 숫자 등 속성 조각의 목록이다. join으로 점 문자열을 만들면 우리 경로 도구와 연결되지만, 원래 속성 이름에 점이 있는 경우 구분이 모호해질 수 있다. 이 문제는 Zod 오류가 잘못된 것이 아니라 두 주소 체계를 번역하는 과정에서 생긴다.
+## Zod issue의 경로를 필드 주소로 바꿉니다
 
-리졸버가 하는 번역에는 이런 정보 손실 가능성이 있다. 어떤 입력 이름을 허용할지, 빈 경로를 어디에 둘지, 동일 경로의 여러 오류를 어떻게 모을지 명시해야 한다. 코어가 검증 라이브러리를 모르게 하는 장점은 이 정책을 없애는 것이 아니라 한 경계에 모으는 데 있다.
+Zod 4 오류를 잡으면 `parseZod4Issues`가 issue 목록을 읽습니다. 각 issue의 `path` 배열을 점으로 연결해 필드 주소를 만듭니다. 예를 들어 사용자 배열의 두 번째 이름에 문제가 있으면 숫자 인덱스가 포함된 경로가 문자열 주소로 바뀝니다. 그 주소는 RHF의 값과 오류가 공유하는 경로 언어입니다.
 
-## 검증 스냅샷이 필요한 이유
+중간 오류 맵은 `Object.create(null)`로 만듭니다. 주석은 필드 이름이 상속된 객체 멤버와 겹칠 때 `!errors[path]` 검사가 잘못될 수 있다는 점을 설명합니다. 일반 객체를 사전처럼 사용할 때 상속 키가 데이터 키와 섞이지 않도록 하는 선택입니다. 경로 유틸리티의 금지 토큰 정책과는 다른 층의 문제입니다.
 
-비동기 resolver에 현재 values 객체를 그대로 넘기고 검증 중 그 객체를 수정하면, 검증 함수가 처음 본 입력과 나중에 읽는 입력이 달라질 수 있다. 어느 결과가 어떤 입력을 검사한 것인지 설명하기 어려워진다. 미니 trigger는 시작할 때 값을 복제하고 그 스냅샷을 전달한다.
+처음 본 경로에는 대표 오류를 넣고, 같은 경로의 추가 issue는 수집 정책에 따라 `types`에 더합니다. 동일 오류 코드가 반복되면 메시지를 배열로 합칠 수 있습니다. 내장 검증에서는 규칙 이름이 비교적 정해져 있지만 외부 스키마는 같은 코드의 여러 실패를 낼 수 있으므로 누적 방식도 그 경우를 다룹니다.
 
-이 스냅샷은 실행 번호와 서로 다른 역할을 한다. 복제는 한 검증 실행의 입력을 안정적으로 만들고, 실행 번호는 완료된 결과를 현재 상태에 적용할지 결정한다. 하나만 있어도 다른 문제가 남을 수 있다. 복제만 하면 오래된 스냅샷 결과가 늦게 적용될 수 있고, 번호만 있으면 실행 도중 입력이 바뀌는 문제가 남는다.
+이 단계의 결과는 아직 평면 경로 맵입니다. `users.1.name`이라는 키를 가진 오류와 `errors.users[1].name`으로 읽는 중첩 오류는 모양이 다릅니다. 실제 패키지는 그다음 `toNestErrors`를 호출해 폼이 기대하는 구조로 바꿉니다. 경로를 문자열로 만드는 단계와 트리를 만드는 단계가 나뉘어 있습니다.
 
-사용자 클래스나 File처럼 clone이 참조를 보존하는 값은 완전한 불변 스냅샷이 아니다. 따라서 그 객체의 내부를 검증 도중 외부에서 변경하지 않는 계약이 필요하다. “clone을 호출했다”라는 사실보다 어떤 종류의 값을 복제하는지가 중요하다는 5장의 내용이 다시 연결된다.
+## union 오류는 첫 분기만 고르지 않습니다
 
-테스트가 deferred 프로미스를 사용하는 이유는 이 적용 순서를 통제하기 위해서다. 옛 검증을 시작하고 값을 바꾸고 새 검증을 끝낸 뒤 옛 검증을 완료한다. 마지막 errors가 새 입력에 맞는지 검사하면 실제 시간이 얼마나 걸렸는지와 관계없이 경합 조건을 재현할 수 있다.
+설치된 Zod 4 처리에는 `invalid_union` 분기가 있습니다. 대표 오류를 선택할 때 모든 후보 중 issue 수가 가장 적은 분기를 찾습니다. 주석은 첫 번째 분기가 사용자가 의도한 형태와 가장 가까운 분기라는 보장이 없다고 설명합니다. union 선언 순서만으로 대표 메시지를 결정하지 않으려는 선택입니다.
 
-## 원본과의 차이
+그렇다고 나머지 분기의 오류를 전부 버리지는 않습니다. 중첩 issue를 처리 목록에 더하면서 부모 경로와 자식 경로를 이어 줍니다. union이 객체 안이나 배열 안에 중첩되었을 때 경로가 끊기지 않도록 하는 것입니다. 오류 종류를 하나의 문자열로 평탄화하면 이런 위치 정보를 잃기 쉽습니다.
 
-- 미니 resolver는 context, names, fields, criteriaMode, native validation 옵션을 받지 않는다.
-- Zod 4.6.7의 객체 출력 스키마만 대상으로 하며 Zod 3과 mini 배포 변형을 자동 판별하지 않는다.
-- 첫 issue만 경로에 저장하고 union 펼치기, 배열 root 병합, raw 옵션을 구현하지 않는다.
-- 빈 경로를 root로 바꾸는 것은 미니의 정책이며 공식 결과와 항상 같지 않다.
-- 동시성 제어는 코어 전체의 revision과 실행 번호를 사용한다. 원본의 필드별 실행 관리 전체를 재현하지 않는다.
+이 코드는 검증의 논리를 다시 구현하는 부분은 아닙니다. 어느 union 분기가 유효한지는 Zod가 판단했고, resolver는 이미 실패한 결과를 사용자에게 어떤 모양으로 전달할지 결정합니다. 검증 엔진과 오류 표현 정책의 책임을 구분하는 사례입니다.
 
-## 정리와 연습
+책의 실습은 union의 모든 내부 조합을 복제하지 않습니다. 대신 중첩 객체와 배열의 실제 오류가 올바른 위치에서 읽히는지를 확인합니다. union 처리의 세부 선택은 설치 소스를 읽은 범위로 설명하고, 실행으로 확인한 계약과 구분합니다. 작은 어댑터를 다시 써서 일부 사례만 맞추는 방식으로 전체 호환성을 주장하지 않습니다.
 
-리졸버는 검증 라이브러리를 폼에 연결하는 경계다. 입력을 받아 성공 출력과 중첩 오류로 번역하고, 코어는 그 결과를 제출과 상태 알림에 연결한다. 비동기 검증에서는 결과의 내용뿐 아니라 지금 적용해도 되는 결과인지도 판단해야 한다.
+## toNestErrors는 ref와 배열 루트까지 붙입니다
 
-1. trim 이후 숫자로 바꾸는 스키마를 만들고 입력값과 제출값의 타입 및 내용을 비교하라. 해답 방향은 `z.input`과 `z.output`, 그리고 현재값과 파싱 출력의 구분이다.
-2. 미니 리졸버에 all 옵션을 추가한다면 같은 code의 메시지를 덮을지 누적할지 정하라. 해답 방향은 공식 types 결과를 비교 기준으로 삼는 것이다.
-3. 배열 최소 길이 오류와 첫 원소 이름 오류를 동시에 만들고 미니와 공식 결과를 비교하라. 해답 방향은 부모 오류와 자식 오류가 한 경로 트리에 공존하는 문제다.
-4. 서로 다른 필드 두 개의 검증을 동시에 시작하여 전체 실행 번호의 한계를 확인하라. 해답 방향은 결과 적용 권한을 이름별로 나누는 설계다.
+설치 패키지의 배포 소스맵에 있는 `src/toNestErrors.ts`를 보면, 각 경로에 해당하는 등록 메타데이터를 읽고 오류에 ref를 붙입니다. 체크박스와 라디오는 대표 placeholder ref가 아니라 `refs[0]`을 사용합니다. 내장 검증에서 그룹의 첫 실제 입력을 쓰는 결정과 연결됩니다.
+
+그다음 배열 이름인지 확인해 배열 전체 오류를 `root`에 놓을지 일반 필드 경로에 놓을지 고릅니다. 이름 목록에서 해당 경로 아래 숫자 인덱스가 있는지 찾는 방식입니다. 스키마 issue의 path만으로는 그 위치가 배열의 전체 오류인지 개별 필드인지 충분하지 않을 수 있으므로 등록 이름 정보가 도움이 됩니다.
+
+이름을 정규식에 넣기 전에는 대괄호 표기를 정리하고 정규식 특수문자를 이스케이프합니다. 필드 경로를 패턴 문자열에 그대로 넣으면 점이나 괄호가 주소의 문자 대신 정규식 연산자가 됩니다. 서로 다른 언어 사이에 문자열을 전달할 때 번역이 필요하다는 점이 여기서도 나타납니다.
+
+네이티브 검증 옵션이 켜졌다면 DOM 유효성 메시지도 반영합니다. 또한 zodResolver는 그 경우 모든 criteria를 수집하는 플래그를 켜지 않는 조건을 사용합니다. 브라우저가 보여 줄 단일 메시지와 모든 오류 목록을 수집하는 UI의 요구가 다르기 때문입니다. 옵션들이 서로 독립적인 스위치라고만 보면 이런 조합 조건을 놓칩니다.
+
+## 예상한 검증 오류만 필드 오류로 바꿉니다
+
+catch 분기는 Zod 4 오류인지 확인한 경우에만 issue 변환을 수행합니다. 다른 예외는 다시 던집니다. 스키마 함수 안의 프로그래밍 오류나 예상하지 않은 실행 실패까지 사용자의 필드 오류로 숨기지 않습니다. 오류 변환의 경계가 명확해야 개발자가 고칠 문제와 사용자가 고칠 입력을 구분할 수 있습니다.
+
+이 차이는 테스트에서도 중요합니다. 실패하는 입력은 `errors`를 기대하고, 실행 중 던진 일반 예외는 프로미스 거부를 기대해야 합니다. 모든 실패를 빈 값과 오류 메시지 하나로 바꾸는 테스트 대역은 실제 어댑터의 계약을 보존하지 않습니다. 이 책의 실습은 설치된 함수를 그대로 실행해 이 구분을 확인합니다.
+
+비동기 refinement가 있다면 기본 parseAsync 경로로 실행합니다. 테스트에서는 타이머를 기다리는 대신 refinement가 기다릴 프로미스를 직접 완료하고 resolver 호출 결과를 await합니다. 검증 완료 신호를 우리가 소유하면 빠른 머신과 느린 머신에서 같은 순서를 재현할 수 있습니다.
+
+## 타입 테스트도 입력과 출력을 나눕니다
+
+스키마에서 `z.input<typeof schema>`와 `z.output<typeof schema>`를 얻으면 수동 인터페이스를 중복해서 만들 필요가 없습니다. 입력 문자열을 숫자로 transform하는 경우 두 타입이 다릅니다. 이 차이를 `useForm`이나 `createFormControl`의 입력·출력 제네릭에 연결하면 `setValue`와 제출 콜백이 각자의 계약을 갖습니다.
+
+폼 입력 타입을 출력 타입으로만 선언하면 숫자 출력에 맞추기 위해 실제 문자열 입력을 단언으로 속이게 될 수 있습니다. 반대로 제출 콜백도 입력 타입으로만 보면 변환된 숫자를 문자열로 취급하게 됩니다. 타입의 목적은 둘을 억지로 같게 만드는 것이 아니라 경계에서 어떻게 달라지는지 표현하는 것입니다.
+
+Vitest 실행만으로 이 타입 관계가 검증되지는 않습니다. 테스트 파일의 `expectTypeOf`와 실제 API 호출을 `tsc`가 검사해야 합니다. 런타임에서는 숫자 출력과 원문 입력의 보존을 확인하고, 컴파일에서는 잘못된 이름·값 조합이 타입에 포함되지 않는지 확인합니다. 두 검사는 서로 다른 실패를 잡습니다.
+
+설치된 zodResolver와 Zod를 실제 폼 제출에 연결한 테스트입니다. 성공 콜백의 출력과 코어에 남아 있는 입력을 따로 확인합니다.
+
+```ts
+// =======================
+// 예제 8.6: 변환 출력과 입력 저장소의 분리
+// labs/02-react-hook-form/08-resolver/reading-resolver.test.ts
+// =======================
+it('제출에는 변환된 값을 전달하지만 입력 저장소에는 원문을 남깁니다', async () => {
+  const schema = z.object({ amount: z.string().transform(Number), name: z.string().trim() })
+  const form = createFormControl<z.input<typeof schema>, unknown, z.output<typeof schema>>({
+    defaultValues: { amount: '42', name: ' Ada ' },
+    resolver: zodResolver(schema),
+  })
+  const submitted = vi.fn<(values: z.output<typeof schema>) => void>()
+
+  await form.handleSubmit(submitted)()
+
+  expect(submitted.mock.calls[0][0]).toEqual({ amount: 42, name: 'Ada' })
+  expect(form.getValues()).toEqual({ amount: '42', name: ' Ada ' })
+  expectTypeOf(form.getValues('amount')).toEqualTypeOf<string>()
+  expectTypeOf<z.output<typeof schema>['amount']>().toEqualTypeOf<number>()
+})
+```
+
+## 정리하면
+
+- resolver는 오류뿐 아니라 성공 시 제출할 출력값도 반환합니다.
+- 코어는 전체 값을 전달하고, 대상 이름과 필드 메타데이터는 options로 따로 전달합니다.
+- 설치된 zodResolver는 스키마 자신의 parse 메서드를 호출하고 Zod 오류만 변환합니다.
+- raw는 검증을 끄지 않고 성공 출력으로 원래 입력을 선택합니다.
+- issue의 경로, 누적 오류, DOM ref, 배열 root를 번역해야 폼의 오류 계약이 완성됩니다.
+
+제가 이 경계에서 배운 점은 검증과 변환을 함께 쓰더라도 입력의 수명과 출력의 수명을 분리할 수 있다는 것입니다. 어댑터가 그 차이를 명시하면 코어는 특정 스키마 라이브러리를 몰라도 제출을 조정할 수 있습니다. 다음 장에서는 변환된 오류와 dirty 표시가 중첩 트리 안에서 어떤 의미를 갖는지 살펴보겠습니다.

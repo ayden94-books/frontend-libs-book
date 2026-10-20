@@ -1,205 +1,399 @@
-# 13장. 같은 코어에 제어 컴포넌트를 연결한다
+# 13장. 같은 코어에 제어 입력을 붙입니다
 
-이 장의 질문은 “DOM에서 직접 값을 읽을 수 없는 입력 컴포넌트도 같은 폼에 참여할 수 있는가”다. 비제어 input을 기본으로 선택했다고 해서 모든 UI를 그 계약에 맞출 수는 없다. 값과 콜백을 명시적으로 받는 커스텀 입력을 연결하려면 코어를 바꾸기보다 어댑터의 방향을 바꾼다.
+달력 컴포넌트가 선택한 날짜를 `onChange(date)`로 돌려줍니다. 드롭다운은 이벤트 대신 선택 객체를 반환하고, 값 prop의 이름도 value가 아닐 수 있습니다. 여기에 `register`의 반환값을 그대로 펼치면 충분할까요? 저는 비제어 입력을 기본으로 하는 라이브러리가 이런 위젯을 어떻게 다루는지 궁금했습니다. 원본은 새 폼 코어를 만들지 않고, 입력과 코어 사이의 방향을 바꿉니다.
 
-## register를 그대로 펼칠 수 없는 입력
+`useController`는 코어 값을 구독해 컴포넌트의 값으로 공급하고, 컴포넌트가 내보낸 값을 코어의 이벤트 모양으로 바꿉니다. `Controller`는 그 훅을 render 함수로 감싼 컴포넌트입니다. 이번 장에서는 이 연결이 값 전달만으로 끝나지 않고 상태 읽기, 포커스, 초기값, 등록 해제까지 포함한다는 점을 읽겠습니다.
 
-일반 input은 name, onChange, onBlur, ref라는 익숙한 prop을 받는다. 하지만 디자인 시스템 컴포넌트는 `text`, `onTextChange`, `onLeave`, `inputRef` 같은 다른 이름을 사용할 수 있다. 이벤트 대신 선택된 객체나 문자열만 콜백으로 전달할 수도 있다.
+## 비제어 코어라는 별도의 제한은 없습니다
 
-여기에 register 반환값을 그대로 펼쳐도 원하는 연결이 생기지 않는다. name은 전달되지만 text가 없고, onChange라는 prop을 컴포넌트가 사용하지 않을 수도 있다. 이 문제는 폼 코어가 값을 저장할 수 없어서가 아니라 컴포넌트의 입출력 계약이 다르기 때문에 생긴다.
+앞에서 본 코어는 값 트리와 등록 정보, 검증과 구독을 관리합니다. 값이 반드시 DOM의 `value`에서만 와야 하는 것은 아닙니다. 이벤트 경로는 입력 종류가 없는 target의 값도 받아들이고, 공개 setValue도 있습니다. 제어 위젯을 지원하려고 검증기와 reset 로직을 다시 만들 필요가 없습니다.
 
-연결부는 코어에서 현재값을 구독하여 UI의 값 prop에 넣고, UI의 변경 콜백을 코어의 값 변경 메서드로 바꾸어 주면 된다. blur와 focus도 같은 방식으로 연결한다. 이렇게 하면 외부 UI의 이름과 폼 내부의 이름을 한곳에서 대응시킬 수 있다.
+달라지는 것은 **어댑터(adapter)**의 역할입니다. 비제어 입력에서는 DOM에서 값을 읽고 필요할 때 직접 반영하는 참조가 중요합니다. 제어 입력에서는 코어 값을 구독해 prop으로 내려주는 흐름이 필요합니다. 두 방식은 같은 저장소를 사용할 수 있지만 값이 화면에 도달하는 경로가 다릅니다.
 
-## field 계약의 다섯 구성 요소
+이 때문에 Controller를 사용한다고 폼 전체가 제어 방식으로 바뀌는 것은 아닙니다. 일반 input은 register로 연결하고, 특정 위젯만 Controller로 연결할 수 있습니다. 각 필드가 같은 코어에 참여하므로 제출, 오류, 기본값의 의미는 공유합니다. 하나의 폼 안에서 입력 어댑터를 섞을 수 있는 구조입니다.
 
-원본 useController가 제공하는 field에는 name, value, onChange, onBlur, ref가 있다. 각각의 역할을 구분해야 연결을 빠뜨리지 않는다.
+반대로 같은 필드를 register와 Controller로 중복 연결할 이유는 없습니다. useController 내부가 이미 등록을 수행합니다. 사용자가 바깥에서 같은 이름을 다시 등록해 props를 겹쳐 펼치면 이벤트와 ref가 서로 덮일 수 있습니다. 어댑터가 소유한 연결과 호출자가 공급할 위젯 prop의 경계를 분명히 해야 합니다.
 
-value는 이번 렌더가 보여 줄 값이다. onChange는 새 값이나 이벤트를 코어에 전달한다. onBlur는 사용자가 입력에서 떠났다는 사실을 전달하여 touched와 검증 시점에 영향을 준다. name은 필드 주소다. ref는 포커스와 입력 관련 명령을 전달할 통로다.
+## 기본값은 현재값부터 찾습니다
 
-value와 onChange만 연결하면 입력은 바뀌므로 얼핏 완성된 것처럼 보인다. 그러나 onBlur가 빠지면 onTouched나 onBlur 검증이 기대대로 실행되지 않는다. ref가 빠지면 제출 실패 후 자동 포커스가 동작하지 않는다. 화면에서 글자가 바뀌는 것만으로 폼 통합이 완성되었다고 판단하면 안 된다.
+```ts
+// =======================
+// 예제 13.1: 제어 필드의 초기값과 두 구독 (src/useController.ts 61~84행)
+// =======================
+  const defaultValueMemo = React.useMemo(() => {
+    const resolved = get(
+      control._formValues,
+      name,
+      get(control._defaultValues, name, defaultValue),
+    );
 
-미니의 useMiniController도 이 계약을 반환한다. register는 규칙과 필드 메타데이터를 만든다. useMiniWatch는 현재값을 지역 구독하고, useMiniFormState는 오류와 dirty/touched를 읽는다. 코어가 저장하는 값은 비제어 입력과 같은 values 트리다.
+    return isUndefined(resolved)
+      ? getNullAncestorValue(control, name)
+      : resolved;
+  }, [control, name, defaultValue]);
 
-`labs/02-react-hook-form/mini/useMiniForm.tsx`
+  const value = useWatch({
+    control,
+    name,
+    defaultValue: defaultValueMemo,
+    exact,
+  }) as FieldPathValue<TFieldValues, TName>;
 
-```tsx
-  return {
-    field: {
-      name, value,
-      onChange: (event: unknown) => control.change(name, getEventValue(event), 'change'),
-      onBlur: () => control.change(name, control.getValues(name), 'blur'),
-      ref: (ref: { focus(): void } | null) => control.setFocusRef(name, ref),
+  const formState = useFormState({
+    control,
+    name,
+    exact,
+  });
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L61-L84)
+
+기본 출력은 현재값에서 먼저 찾고, 없으면 코어 기본값과 필드 defaultValue를 봅니다. 이미 사용자가 입력한 값이 있는데 필드가 다시 렌더링되었다는 이유로 prop의 defaultValue로 덮어쓰지 않으려는 우선순위입니다. 기본값은 현재값보다 앞에 서는 지속 제어값이 아닙니다.
+
+값이 undefined로 해결되면 `getNullAncestorValue`를 확인합니다. 부모 객체가 명시적으로 null인 경우 단순히 경로가 없는 것과 구분하려는 경계입니다. 부모를 비운 뒤 자식 기본값이 예전 값으로 살아나는 것은 의도와 다를 수 있습니다. 중첩 값에서 부재와 명시적 비움의 차이를 제어 입력 연결에서도 유지합니다.
+
+이렇게 얻은 기본 출력을 useWatch에 넘깁니다. 값 변화는 훅 위치의 리액트 상태를 통해 전달됩니다. 동시에 useFormState로 같은 이름의 오류와 dirty, touched 같은 상태를 구독할 준비를 합니다. 값 구독과 상태 구독이 서로 다른 훅이라는 점이 중요합니다. 이름이 같더라도 값과 평가 상태의 변화 시점은 다릅니다.
+
+exact는 기본 true입니다. 12장에서 읽었듯 이 버전의 exact는 같은 이름뿐 아니라 조상 객체의 교체도 받습니다. profile.name을 제어하는 위젯이 profile 전체 교체를 무시하면 오래된 값을 prop으로 받을 수 있으므로, 이 이름 필터의 조상 조건이 여기서 실제 의미를 갖습니다.
+
+## 등록 메서드는 같은 코어에서 가져옵니다
+
+```ts
+// =======================
+// 예제 13.2: 등록 결과와 최신 props를 보관 (src/useController.ts 86~97행)
+// =======================
+  const _props = React.useRef(props);
+  const _proxyRef = React.useRef<any>(null);
+
+  const _registerProps = React.useRef(
+    control.register(name, {
+      ...props.rules,
+      value,
+      ...(isBoolean(props.disabled) ? { disabled: props.disabled } : {}),
+    }),
+  );
+
+  _props.current = props;
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L86-L97)
+
+control.register에 규칙과 현재값, 필요한 disabled 옵션을 넘깁니다. 반환된 onChange와 onBlur는 나중에 어댑터가 호출합니다. 별도의 검증 이벤트 체계를 만들지 않고 앞 장들에서 읽은 코어 이벤트로 다시 들어가는 구조입니다. 그래서 제어 입력도 같은 mode와 criteriaMode를 사용할 수 있습니다.
+
+이 코드를 읽을 때 useRef의 초기 인자가 지연 실행이라고 생각하면 안 됩니다. `control.register(...)`라는 표현식은 렌더 중 평가됩니다. ref가 보관하는 값의 초기화와 인자 표현식의 실행은 다른 문제입니다. 원본은 재등록이 메타데이터를 갱신하는 동작이라는 전제 위에서 이 형태를 사용합니다.
+
+`_props.current = props`는 최신 규칙과 옵션을 나중의 콜백에서 읽도록 합니다. 콜백 함수 참조를 매번 바꾸지 않으면서도 오래된 props에 갇히지 않게 하는 패턴입니다. 구독 콜백과 compute를 ref로 연결했던 useWatch와 같은 수명 분리 원리를 볼 수 있습니다.
+
+reset처럼 코어가 등록 트리를 교체한 뒤에는 기존 이벤트 연결이 다시 등록을 보완해야 할 수 있습니다. 아래 onChange와 onBlur가 필드 존재 여부를 확인하는 이유입니다. 제어 컴포넌트는 화면에 남아 있는데 내부 메타데이터가 재구성된 상황까지 연결을 이어가야 합니다.
+
+## fieldState도 읽을 때 관심을 기록합니다
+
+```ts
+// =======================
+// 예제 13.3: 필드 상태를 이름별 getter로 제공 (src/useController.ts 99~127행)
+// =======================
+  const fieldState = React.useMemo(
+    () =>
+      Object.defineProperties(
+        {},
+        {
+          invalid: {
+            enumerable: true,
+            get: () => !!get(formState.errors, name),
+          },
+          isDirty: {
+            enumerable: true,
+            get: () => !!get(formState.dirtyFields, name),
+          },
+          isTouched: {
+            enumerable: true,
+            get: () => !!get(formState.touchedFields, name),
+          },
+          isValidating: {
+            enumerable: true,
+            get: () => !!get(formState.validatingFields, name),
+          },
+          error: {
+            enumerable: true,
+            get: () => get(formState.errors, name),
+          },
+        },
+      ) as ControllerFieldState,
+    [formState, name],
+  );
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L99-L127)
+
+fieldState는 invalid, isDirty, isTouched, isValidating, error를 getter로 제공합니다. 각 getter는 지역 formState의 해당 트리에서 이름을 조회합니다. 별도의 필드 상태 저장소를 만들지 않고, 폼 상태를 필드 관점으로 읽는 표면을 만듭니다. 데이터 중복 없이 더 작은 API를 제공하는 방식입니다.
+
+예를 들어 fieldState.isDirty를 읽으면 formState.dirtyFields를 읽습니다. 이 접근은 이전 장의 프록시 getter를 통해 관심을 기록합니다. fieldState 자체를 만들었다는 이유만으로 모든 상태 키가 구독되는 것은 아닙니다. 실제로 필요한 속성을 읽는 순간 해당 상태 종류와 연결됩니다.
+
+invalid는 오류의 존재 여부이고 error는 오류 객체입니다. 둘 중 무엇을 읽는지에 따라 표시 방식은 달라지지만 내부에서는 같은 errors 트리를 봅니다. isTouched와 isDirty는 각각 touchedFields와 dirtyFields에서 읽으므로, 제어 입력에서도 상호작용 이력과 기준값의 차이가 분리됩니다.
+
+이 getter에는 enumerable이 true로 지정되어 있습니다. 앞 장의 formState 읽기 표면과 속성 기술자가 다릅니다. 서로 모두 프록시처럼 동작한다고 객체 전개의 결과까지 같다고 가정해서는 안 됩니다. 작은 읽기 표면마다 어떤 접근 문법을 지원할지 선택이 다를 수 있습니다.
+
+실습에서는 value 변경 뒤 isDirty가 켜지고 blur 뒤 isTouched가 켜지는지 확인합니다. 두 상태가 같은 순간에 무조건 바뀌는 것이 아니라 각 사건에 맞춰 움직여야 합니다. 제어 위젯이 onBlur 연결을 빠뜨리면 값은 바뀌어도 touched와 onBlur 검증 정책은 기대대로 동작하지 않을 수 있습니다.
+
+## onChange는 값을 코어의 이벤트로 번역합니다
+
+```ts
+// =======================
+// 예제 13.4: 외부 입력을 이름 있는 change 이벤트로 변환 (src/useController.ts 129~149행)
+// =======================
+  const onChange = React.useCallback(
+    (event: unknown) => {
+      const value = getEventValue(event);
+
+      if (!get(control._fields, name)) {
+        _registerProps.current = control.register(name, {
+          ..._props.current.rules,
+          value,
+        });
+      }
+
+      return _registerProps.current.onChange({
+        target: {
+          value: getEventValue(event),
+          name: name as InternalFieldName,
+        },
+        type: EVENTS.CHANGE,
+      });
     },
-    fieldState: {
-      error: lookupError(state.errors, name).error,
-      isDirty: Boolean(get(state.dirtyFields, name)),
-      isTouched: Boolean(get(state.touchedFields, name)),
+    [name, control],
+  );
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L129-L149)
+
+외부 입력은 unknown으로 받습니다. `getEventValue`가 이벤트라면 그 안의 값을 읽고, 이벤트가 아니면 값 자체를 사용합니다. 따라서 일반 input의 이벤트와 문자열을 직접 주는 위젯을 같은 어댑터로 연결할 수 있습니다. 콜백 이름이 다르면 위젯의 콜백에 field.onChange를 연결하면 됩니다.
+
+그다음 코어가 기대하는 `target: { value, name }`과 change 종류를 만듭니다. 여기에는 DOM의 type이 없습니다. 코어는 앞 장에서 본 분기에 따라 getEventValue로 이 값을 읽습니다. DOM 종류별 그룹 수집을 다시 수행하지 않고 이미 외부 컴포넌트가 만든 하나의 값을 받아들이는 경계입니다.
+
+이 번역 덕분에 드롭다운이 선택 객체를 내보내거나 체크박스가 boolean을 내보낼 수 있습니다. 다만 그 값이 폼 모델에서 어떤 타입인지 정해야 합니다. 위젯의 선택 객체 전체를 저장할지 ID만 저장할지는 어댑터를 사용하는 애플리케이션의 결정입니다. 라이브러리가 외부 객체의 도메인 의미를 추론하지는 않습니다.
+
+반환값은 등록 핸들러의 결과를 그대로 반환합니다. 코어 onChange가 비동기 검증을 수행하므로 프로미스 형태의 결과를 받을 수 있습니다. 원본 useController 테스트도 promise-like 반환을 확인합니다. 실습에서는 field.onChange의 결과를 await해 이벤트 처리가 끝난 시점에 단언할 수 있습니다.
+
+이것은 이벤트가 끝날 때까지 실제 화면 사용자 입력을 멈춘다는 뜻이 아닙니다. 호출자는 필요한 경우 결과를 기다릴 수 있고, 리액트 이벤트 시스템은 자기 방식으로 처리합니다. 테스트에서 임의의 sleep을 넣지 않고 정확한 작업 결과를 기다릴 수 있는 계약으로 이해하면 좋습니다.
+
+## onBlur는 외부 이벤트의 값에 기대지 않습니다
+
+```ts
+// =======================
+// 예제 13.5: blur에는 코어의 현재값을 사용 (src/useController.ts 151~168행)
+// =======================
+  const onBlur = React.useCallback(() => {
+    const value = get(control._formValues, name);
+
+    if (!get(control._fields, name)) {
+      _registerProps.current = control.register(name, {
+        ..._props.current.rules,
+        value,
+      });
+    }
+
+    return _registerProps.current.onBlur({
+      target: {
+        value,
+        name: name as InternalFieldName,
+      },
+      type: EVENTS.BLUR,
+    });
+  }, [name, control]);
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L151-L168)
+
+onBlur는 인자를 읽지 않고 코어의 현재값을 가져옵니다. 커스텀 위젯은 blur 콜백에 값이나 DOM target을 제공하지 않을 수 있습니다. 이미 change에서 코어에 값이 반영되었다면 blur의 역할은 그 값을 다시 수집하기보다 상호작용이 끝났다는 사건을 알리는 것입니다.
+
+이 방식은 위젯의 이벤트 형식에 대한 요구를 줄입니다. `onLeave`처럼 아무 인자 없는 콜백을 제공하는 컴포넌트도 field.onBlur를 연결할 수 있습니다. 값 변경과 포커스 이탈을 각각 코어 계약으로 바꾸면 외부 UI의 이름과 내부 API를 한곳에서 대응시킬 수 있습니다.
+
+하지만 onChange를 빠뜨린 채 onBlur만 연결하면 최신값을 알 수 없습니다. 이 함수는 외부 위젯 안의 비공개 상태를 찾아 읽지 않습니다. 코어에 이미 있는 값을 사용하는 구조이므로, 값 변화의 경로가 정상적으로 연결되어 있어야 합니다. 어댑터의 각 연결이 어떤 전제를 갖는지 이해해야 합니다.
+
+등록 정보가 사라졌다면 blur에서도 다시 등록합니다. reset 이후 첫 사건이 change가 아니라 blur일 수 있기 때문입니다. 같은 보완이 두 이벤트에 있는 것은 중복처럼 보여도 각 진입점의 수명을 지키는 역할입니다. 어느 사건이 먼저 올지 하나로 고정하지 않습니다.
+
+## ref에는 값 대신 할 수 있는 동작을 남깁니다
+
+```ts
+// =======================
+// 예제 13.6: 제어 위젯 참조의 기능을 감싸는 부분 (src/useController.ts 170~191행)
+// =======================
+  const ref = React.useCallback(
+    (elm: any) => {
+      if (elm) {
+        _proxyRef.current = {
+          focus: () => isFunction(elm.focus) && elm.focus(),
+          select: () => isFunction(elm.select) && elm.select(),
+          setCustomValidity: (message: string) =>
+            isFunction(elm.setCustomValidity) && elm.setCustomValidity(message),
+          reportValidity: () =>
+            isFunction(elm.reportValidity) && elm.reportValidity(),
+        };
+      }
+
+      const field = get(control._fields, name);
+
+      if (field && field._f && elm) {
+        field._f.ref = _proxyRef.current;
+        field._f._c = true;
+      }
     },
-  }
+    [control._fields, name],
+  );
 ```
 
-onChange에서 getEventValue를 쓰므로 이벤트 모양과 이미 추출한 문자열을 모두 처리할 수 있다. 제어 컴포넌트의 내부 DOM을 다시 찾아 읽지는 않는다. UI가 전달한 값이 이 연결의 입력이다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L170-L191)
 
-## 원본은 두 종류의 구독을 조합한다
+제어 입력의 ref는 실제 요소 전체를 코어에 저장하는 대신 focus, select, setCustomValidity, reportValidity를 가진 작은 객체로 감쌉니다. 각 메서드가 실제로 함수인지 확인하고 호출합니다. 값은 useWatch와 onChange로 연결되어 있으므로, ref는 주로 입력에 수행할 동작을 제공하는 역할입니다.
 
-원본 [`src/useController.ts` L73-L85](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L73-L85)는 useWatch로 값을 구독하고 useFormState로 상태를 구독한다. 이름과 exact를 함께 전달한다. 제어 입력 전용의 별도 저장소를 만들지 않는다.
+이렇게 나누면 위젯이 반드시 HTMLInputElement와 동일한 객체를 노출할 필요는 줄어듭니다. 포커스를 줄 수 있는 핸들을 제공한다면 그 기능을 연결할 수 있습니다. 하지만 위젯이 focus를 제공하지 않으면 오류 포커스도 수행할 수 없습니다. 값을 잘 주고받는 것과 포커스 계약을 지원하는 것은 별도 확인 사항입니다.
 
-이 구조는 앞의 두 장을 조합한 결과다. 입력 화면에는 값 구독이 필요하고, 오류 표시에는 상태 구독이 필요하다. 두 변화의 빈도가 다르므로 하나의 무조건적인 전체 폼 구독으로 합치지 않는다.
+`_c` 표시는 이 필드가 제어 연결이라는 사실을 메타데이터에 남깁니다. 6장의 빈 값 검사에서 DOM의 빈 문자열을 무조건 기준으로 삼지 않던 조건과 이어집니다. 값의 권위가 DOM 프로퍼티가 아니라 제어 흐름에 있다는 정보를 검증 쪽에 전달합니다.
 
-fieldState는 원본 [`L99-L127`](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L99-L127)에서 getter들로 구성된다. invalid, isDirty, isTouched, isValidating, error를 읽을 때 해당 formState 정보를 참조한다. fieldState 객체가 있다고 모든 상태 키를 즉시 읽는 것은 아니다.
+ref 콜백이 null을 받는다고 여기서 즉시 unregister하지는 않습니다. 실제 정리 정책은 아래 이펙트 cleanup이 shouldUnregister와 배열 작업 상태를 보고 결정합니다. DOM 참조 수신과 논리 필드 수명을 한 콜백에 모두 몰아넣지 않습니다.
 
-미니는 반환 객체를 만들면서 errors, dirtyFields, touchedFields를 모두 읽는다. 따라서 그 상태 키를 모두 구독하게 되어 원본보다 구독이 넓다. 본문 코드가 짧은 대신 읽기 지연을 완전히 재현하지 않는다는 점을 분명히 한다.
+외부 컴포넌트가 ref를 `inputRef` 같은 다른 prop으로 받는다면 그 prop에 field.ref를 연결해야 합니다. field 객체를 그대로 펼치는 방식은 위젯의 prop 이름이 맞을 때만 유효합니다. 어댑터는 이름을 번역할 재료를 제공하지만, 외부 API의 실제 prop 계약을 확인하는 일까지 대신하지는 않습니다.
 
-## onChange는 원본 register 경로로 들어간다
+## field 객체는 한 방향의 값과 두 종류의 사건을 담습니다
 
-원본 [`useController.ts` L129-L149](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L129-L149)는 전달된 값에서 getEventValue를 얻고, 이름과 값을 가진 target을 만들어 등록 핸들러에 전달한다. 실제 DOM 이벤트와 모양이 비슷한 내부 이벤트로 번역하는 것이다.
+```ts
+// =======================
+// 예제 13.7: 외부 컴포넌트에 전달할 필드 계약 (src/useController.ts 193~205행)
+// =======================
+  const field = React.useMemo(
+    () => ({
+      name,
+      value,
+      ...(isBoolean(disabled) || formState.disabled
+        ? { disabled: formState.disabled || disabled }
+        : {}),
+      onChange,
+      onBlur,
+      ref,
+    }),
+    [name, disabled, formState.disabled, onChange, onBlur, ref, value],
+  );
+```
 
-이 target에는 일반 DOM input의 type을 반드시 넣지 않는다. 4장에서 본 원본 onChange는 target.type 유무에 따라 ref를 읽을지 이벤트 값을 읽을지 나눈다. 제어 컴포넌트가 보낸 값이 DOM 재조회로 덮이지 않도록 두 경로가 맞물린다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L193-L205)
 
-미니는 합성 이벤트 객체를 만들지 않고 공통 `control.change`를 직접 호출한다. register의 비제어 이벤트도 결국 같은 change 함수로 들어간다. 중간 모양은 다르지만 저장 이후 dirty와 검증 정책을 공유한다는 설계는 같다.
+field에는 name, value, onChange, onBlur, ref가 모입니다. 필요하면 disabled도 포함됩니다. 값은 코어에서 위젯으로 내려가고, change와 blur는 위젯에서 코어로 올라갑니다. ref는 코어가 위젯에 동작을 요청할 통로입니다. 같은 객체 안에 있지만 방향과 책임은 서로 다릅니다.
 
-값 변환을 어디에서 할지도 명확히 해야 한다. 커스텀 컴포넌트가 숫자를 반환한다면 문자열 DOM 변환을 다시 적용할 필요가 없다. 숫자 문자열을 반환한다면 어댑터에서 Number로 바꿀지 스키마에서 변환할지 선택한다. 하나의 입력에 여러 변환 단계를 겹치면 어떤 값을 검증하는지 불명확해진다.
+메모이제이션의 의존성에는 value와 name뿐 아니라 disabled 상태와 콜백들이 들어 있습니다. 값이 변하면 field 객체도 갱신될 수 있습니다. field의 참조가 영원히 같을 것이라고 기대해서는 안 됩니다. 안정적인 콜백과 변화해야 하는 값 표면을 함께 담는 객체이기 때문입니다.
 
-## onBlur는 값 변경과 같은 뜻이 아니다
+formState.disabled가 켜지면 필드의 개별 disabled와 합쳐 최종 속성을 만듭니다. 또 별도 이펙트가 코어의 disabled 이름 집합을 갱신합니다. UI를 비활성화하는 표시와 검증·제출에서 해당 이름을 다루는 정책을 연결해야 일관된 동작이 됩니다. 화면만 회색으로 만드는 것으로 폼 계약이 완성되는 것은 아닙니다.
 
-원본 [`useController.ts` L151-L168](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L151-L168)는 코어의 현재값을 읽어 blur 이벤트를 구성한다. 입력 컴포넌트가 blur 콜백에서 새 값을 반환하지 않아도 된다. 이미 저장된 값에 대해 상호작용 종료를 알리면 된다.
+체크박스처럼 값 prop이 아니라 checked를 사용하는 위젯은 field.value를 알맞게 대응시켜야 합니다. 문자열 필드처럼 value에 그대로 넣으면 체크 여부의 제어 계약과 다를 수 있습니다. 원본 테스트도 checked에 boolean을 연결하는 형태와 외부 값 변환을 하는 형태를 나누어 확인합니다.
 
-미니도 `control.getValues(name)`을 사용한다. custom UI가 onLeave라는 이름으로 blur 의미를 전달하면 field.onBlur를 연결한다. 이 연결이 없으면 touched가 남지 않으므로 validation mode뿐 아니라 “사용자가 만진 뒤에만 오류 표시” 같은 화면 조건도 달라진다.
+## 등록 해제는 보존 정책과 배열 작업을 함께 봅니다
 
-변경 직후 blur가 이어지는 상황에서는 저장 순서가 중요하다. 미니 change는 await 이전에 값을 동기적으로 저장하고 알림을 보낸다. 따라서 다음 blur가 현재값을 읽을 때 최신 값을 얻는다. 검증 프로미스 완료가 값 저장의 전제는 아니다.
+이펙트가 시작되면 코어 옵션과 필드 옵션을 합쳐 `_shouldUnregisterField`를 계산합니다. 등록을 다시 맞추고 mount와 제어 표시를 켭니다. shouldUnregister를 사용하는 필드는 기본값과 현재값의 출발점도 다시 준비합니다. 입력이 화면에 생기는 사건은 값과 기준의 수명에도 영향을 줍니다.
 
-## ref는 반드시 DOM 전체일 필요가 없다
+현재값이 이미 있으면 무조건 기본값으로 덮지 않고, undefined인 경우에만 보충하는 조건이 있습니다. 재마운트와 새 입력은 다를 수 있습니다. 같은 필드를 다시 보여 줄 때 이전 편집을 남길지 새 기준을 사용할지는 이 정책과 코어 옵션에 의해 정해집니다.
 
-원본 [`useController.ts` L170-L191](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L170-L191)는 외부 요소에서 focus, select, setCustomValidity, reportValidity를 호출할 수 있는 프록시 ref를 만든다. 코어가 필요한 능력만 제공하는 방식이다.
+```ts
+// =======================
+// 예제 13.8: 배열 작업 중 해제를 보류하는 cleanup (src/useController.ts 264~273행)
+// =======================
+    return () => {
+      (
+        isArrayField
+          ? _shouldUnregisterField && !control._state.action
+          : _shouldUnregisterField
+      )
+        ? control.unregister(name)
+        : updateMounted(name, false);
+    };
+  }, [name, control, isArrayField, shouldUnregister]);
+```
 
-커스텀 UI가 실제 input을 외부로 노출하지 않더라도 focus 메서드를 가진 핸들을 제공하면 포커스 연결이 가능할 수 있다. 미니는 그중 focus만 요구한다. 입력값은 이미 value와 onChange로 전달하므로 ref에서 value를 읽을 필요가 없다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useController.ts#L264-L273)
 
-이것은 등록 ref를 생략해도 된다는 뜻과 다르다. 코어가 실패 후 어느 컴포넌트를 활성화할지 알 수 있어야 한다. 외부 UI의 ref가 감싼 div만 가리키고 그 div에 focus가 실제 입력으로 전달되지 않는다면, 타입상 함수가 있어도 사용자 경험은 다를 수 있다. 테스트는 실제 활성 요소를 확인해야 한다.
+배열 필드이면 unregister 조건에 `!control._state.action`이 추가됩니다. 행 이동 과정에서 이름과 ref가 재연결되는 것을 실제 삭제로 오해하지 않으려는 장치입니다. shouldUnregister를 켰더라도 배열 연산 중에는 무조건 값을 버리지 않습니다.
 
-미니의 setFocusRef는 register로 만들어 둔 필드에 focus 함수를 저장한다. ref가 null이면 focus를 지운다. 값 저장과 포커스 능력을 분리했으므로 제어 입력을 비제어 DOM 목록에 넣지 않고도 첫 오류 포커스에 참여시킬 수 있다.
+등록 해제를 하지 않는 경우에는 mount를 false로 표시합니다. 값이 남아 있다고 현재 화면에 마운트된 필드인 것은 아닙니다. 검증은 mount 여부를 별도로 보므로, 값 보존과 활성 검증 대상의 수명을 나눌 수 있습니다. 6장에서 마운트 조건을 먼저 확인한 이유가 여기서 이어집니다.
 
-## 가짜 UI 컴포넌트로 계약을 증명한다
+이 cleanup은 name이 바뀔 때도 이전 이름의 연결을 정리하는 역할을 합니다. 같은 컴포넌트 인스턴스가 다른 경로를 편집하게 되면, 이전 필드와 새 필드를 동시에 소유하는 상태를 남겨서는 안 됩니다. 12장의 useWatch가 같은 렌더에서 새 이름의 값을 반환하는 경로와 함께 동작합니다.
 
-특정 디자인 시스템 패키지를 설치하지 않고도 어댑터를 테스트할 수 있다. prop 이름이 다른 FakeInput을 만들고 내부에는 실제 input을 렌더링한다. 라이브러리 특유의 복잡한 스타일보다 계약 번역이 올바른지에 집중한다.
+## Controller는 useController를 한 번 감쌉니다
 
-`labs/02-react-hook-form/mini/react.test.tsx`
+```ts
+// =======================
+// 예제 13.9: render 함수로 훅 결과를 전달 (src/controller.tsx 18~25행)
+// =======================
+export const Controller = <
+  TFieldValues extends FieldValues = FieldValues,
+  TName extends FieldPath<TFieldValues> = FieldPath<TFieldValues>,
+  TTransformedValues = TFieldValues,
+>(
+  props: ControllerProps<TFieldValues, TName, TTransformedValues>,
+) =>
+  props.render(useController<TFieldValues, TName, TTransformedValues>(props));
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/controller.tsx#L18-L25)
+
+실행 코드는 useController를 호출한 결과를 props.render에 넘기는 것이 전부입니다. Controller를 사용한다고 또 다른 저장소나 검증기가 생기지 않습니다. 컴포넌트 문법으로 연결할지 훅을 직접 호출하는 컴포넌트를 만들지는 표현 방식의 차이입니다.
+
+훅은 재사용 가능한 입력 컴포넌트를 만들 때 편리합니다. 컴포넌트 내부에서 field와 fieldState를 읽고 외부 위젯의 prop 이름에 맞춰 연결할 수 있습니다. Controller는 폼을 작성하는 자리에서 render 함수를 통해 연결을 바로 표현하기 좋습니다. 어느 쪽이든 실제 구독과 수명은 같은 useController 구현을 사용합니다.
+
+타입 매개변수는 폼 값과 필드 이름, 변환 출력의 관계를 전달합니다. 실행 부분이 짧아도 타입 선언이 필요한 이유입니다. name이 어떤 값 타입을 가리키는지 알아야 field.value가 외부 컴포넌트의 입력과 맞는지 검사할 수 있습니다. 10장의 경로 타입이 다시 사용자 API에 연결됩니다.
+
+## 별도 useState를 더하면 무엇이 달라질까요
+
+제어 위젯을 연결하면서 field.value를 다시 지역 useState에 복사하고 그 값을 화면에 쓰는 코드를 생각해 볼 수 있습니다. 그러면 코어와 지역 상태라는 두 개의 값 원천이 생깁니다. change에서는 둘 다 갱신하고, reset에서는 지역 상태도 맞추고, 외부 values 변경에서도 동기화해야 합니다.
+
+원본 어댑터는 그 복사본을 요구하지 않습니다. useWatch가 코어를 구독해 value를 공급하므로 reset과 프로그램 변경도 같은 경로로 위젯에 전달됩니다. 별도 편집 버퍼가 제품 요구라면 의도적으로 둘 수 있지만, 단순 연결을 위해 복제하면 수명과 동기화 책임이 늘어납니다.
+
+특히 reset 테스트가 이 차이를 잘 드러냅니다. 입력 이벤트로는 정상 동작해도 폼의 reset을 호출했을 때 위젯이 이전 지역값을 계속 보여 줄 수 있습니다. 따라서 제어 컴포넌트 실습은 사용자 change뿐 아니라 프로그램 setValue와 reset도 확인해야 합니다. 양방향 연결의 두 방향이 모두 살아 있어야 합니다.
+
+## 렌더 격리는 제어 입력에서도 필요합니다
+
+제어 입력은 value가 바뀌면 그 값을 받는 컴포넌트가 다시 렌더링되는 것이 자연스럽습니다. 목표는 그 렌더를 없애는 것이 아니라 관련 없는 형제와 루트까지 불필요하게 확장하지 않는 것입니다. useController가 값과 상태 구독을 훅 수준에 둔 이유입니다.
+
+원본 테스트는 두 Controller 필드 중 하나를 바꿨을 때 각 필드의 렌더 수가 어떻게 달라지는지 확인합니다. 한 필드가 dirty와 touched를 읽으면 그 상태 전이에도 반응하지만, 다른 필드가 그 키를 읽지 않으면 같은 알림을 모두 소비하지 않습니다. 제어 여부와 선택 구독은 독립적으로 조합할 수 있습니다.
+
+실습에서도 두 필드를 나누고 마운트 이후 증가분을 비교합니다. 동시에 바뀐 필드의 실제 value와 fieldState를 확인합니다. 화면을 갱신하지 않는 잘못된 어댑터가 렌더 횟수만 적어서 통과해서는 안 됩니다. 필요한 변화는 반영하고 관련 없는 변화만 격리하는 것이 계약입니다.
+
+## 실습에서 네 방향을 확인합니다
+
+첫째, 문자열을 직접 field.onChange에 전달해 코어 값과 위젯 표시가 함께 바뀌는지 확인합니다. 둘째, field.onBlur를 호출해 touched가 기록되는지 봅니다. 셋째, 코어 reset으로 값을 바꾸었을 때 위젯이 새 기본값을 표시하는지 확인합니다. 넷째, 실제 입력 ref가 오류 포커스나 명시적 포커스 연결에 참여할 수 있는지 검사합니다.
+
+이 네 방향을 함께 보면 어댑터가 값 하나를 옮기는 함수보다 넓다는 것을 알 수 있습니다. 입력에서 코어로, 코어에서 입력으로, 상호작용에서 상태로, 오류에서 포커스로 이어지는 통로가 각각 필요합니다. 외부 UI 라이브러리를 연결할 때도 어떤 통로를 제공하는지 먼저 확인하면 누락을 찾기 쉽습니다.
+
+테스트는 실제 react-hook-form을 import하고 실제 리액트 훅을 렌더링합니다. 작은 useController 복제품이 같은 결과를 낸다는 것만으로는 설치 버전의 reset·구독·ref 조합을 확인할 수 없습니다. 이 장의 주장은 원본 연결 전체를 통과하는 테스트에서 확인합니다.
+
+이 테스트는 DOM 이벤트 없이 문자열을 직접 전달합니다. 같은 코어에서 값과 dirty, blur에 따른 touched가 연결되는지 확인합니다.
 
 ```tsx
-  function FakeInput({ text, onTextChange, onLeave, inputRef }: {
-    text: string; onTextChange(value: string): unknown; onLeave(): unknown;
-    inputRef(ref: HTMLInputElement | null): void;
-  }) {
-    return <input aria-label="custom" ref={inputRef} value={text}
-      onChange={(event) => { onTextChange(event.target.value) }} onBlur={() => { onLeave() }} />
-  }
+// =======================
+// 예제 13.10: 직접 값과 blur의 제어 연결
+// labs/02-react-hook-form/13-controller/reading-controller.test.tsx
+// =======================
+it('직접 전달한 값과 blur를 같은 코어의 dirty와 touched에 연결합니다', async () => {
+  const { result } = renderHook(() => {
+    const form = useForm({ defaultValues: { name: '' } })
+    const controller = useController({ control: form.control, name: 'name' })
+    void controller.fieldState.isDirty
+    void controller.fieldState.isTouched
+    return { form, ...controller }
+  })
+
+  await act(async () => { await result.current.field.onChange('Ada') })
+  await act(async () => { await result.current.field.onBlur() })
+
+  expect(result.current.field.value).toBe('Ada')
+  expect(result.current.form.getValues('name')).toBe('Ada')
+  expect(result.current.fieldState).toMatchObject({ isDirty: true, isTouched: true })
+})
 ```
 
-같은 테스트의 연결 컴포넌트다.
+## 정리하면
 
-```tsx
-  function Field() {
-    const { field } = useMiniController(control, 'name', { required: 'required' })
-    return <FakeInput text={String(field.value ?? '')} onTextChange={field.onChange} onLeave={field.onBlur} inputRef={field.ref} />
-  }
-```
+- useController는 같은 폼 코어에 값 구독과 이벤트 변환을 붙입니다.
+- fieldState의 getter는 필요한 상태 종류를 지역 구독에 연결합니다.
+- onChange는 외부 값이나 이벤트를 이름 있는 코어 이벤트로 바꿉니다.
+- onBlur는 코어의 현재값을 사용하고, ref는 포커스와 유효성 표시 기능을 제공합니다.
+- shouldUnregister와 배열 작업 상태가 필드 정리의 수명을 함께 결정합니다.
 
-표시값의 undefined를 빈 문자열로 바꾸는 부분은 UI 경계의 선택이다. 코어의 모든 undefined를 무조건 문자열로 바꾸지는 않는다. 이 FakeInput은 문자열 입력이므로 text prop에 문자열을 전달하는 계약을 만든다.
-
-테스트는 실제 change와 blur를 발생시켜 코어 값과 touched를 확인한다. 이후 값을 비우고 실패 제출을 실행하여 input에 포커스가 돌아오는지 확인한다. 값 변경, 상호작용 기록, 오류 포커스라는 세 책임이 한 연결에서 작동해야 통합이 완성된다.
-
-## 이중 등록을 피한다
-
-Controller가 이미 register 경로를 사용한다면 같은 입력에 별도의 register 반환값을 또 펼칠 필요가 없다. 두 핸들러가 서로 덮이거나 동일 변경이 중복 전달될 수 있다. 제어 어댑터의 field를 사용하거나 비제어 register를 사용하거나, 한 입력의 입구를 명확히 정한다.
-
-그렇다고 한 폼 전체에서 두 방식 중 하나만 골라야 하는 것은 아니다. 일반 텍스트 input은 register로 연결하고 날짜 선택기는 Controller로 연결할 수 있다. 둘 다 같은 control의 이름 공간을 사용하므로 기본값, 오류, 제출에 함께 참여한다.
-
-이 공존이 중요한 설계 결론이다. 비제어를 기본으로 선택한 코어가 제어 UI를 지원하려고 완전히 다른 데이터 모델을 만들 필요는 없다. 입력에서 값이 들어오는 방식과 화면에 값을 내보내는 방식만 다르고, 저장·검증·제출은 공유할 수 있다.
-
-## Controller 컴포넌트의 얇은 역할
-
-원본 [`src/controller.tsx` L18-L25](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/controller.tsx#L18-L25)는 useController 결과를 render prop에 전달한다. 이 파일 자체는 짧다. 핵심 로직을 찾으려면 useController와 그 안의 useWatch, useFormState, register 호출을 따라가야 한다.
-
-컴포넌트 API는 JSX에서 제어 입력을 연결하기 편한 형태이고, 훅 API는 사용자 컴포넌트 안에서 조합하기 편한 형태다. 두 API가 같은 코어를 공유하므로 동작을 중복 구현하지 않는다.
-
-원본 [`src/__tests__/useController.test.tsx` L140-L180](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/__tests__/useController.test.tsx#L140-L180) 부근은 각 useController 수준의 구독 분리를 다룬다. 제어 입력이라고 해서 폼 전체가 항상 다시 렌더링되는 것은 아니다. 제어값을 보관하는 구독 상태가 어디에 있는지가 중요하다.
-
-## 같은 폼에서 두 입력 방식을 함께 실행한다
-
-일반 이름 input은 register로 연결하고 커스텀 표시 이름 입력은 useMiniController로 연결한다고 하자. 둘은 서로 다른 컴포넌트 계약을 가지지만 같은 control을 전달받는다. getValues는 두 이름을 같은 객체에서 읽고, handleSubmit은 같은 검증 흐름에서 두 규칙을 처리한다.
-
-비제어 이름 입력의 change는 ref에서 문자열을 읽어 코어에 저장한다. 제어 표시 이름 입력의 change는 UI가 전달한 문자열을 코어에 저장한다. 그 뒤 dirty 계산과 mode 판정은 공통 change 함수가 담당한다. 값 추출이 다르다고 이후 상태 기계를 두 벌 만들지 않는다.
-
-프로그램에서 reset을 호출하면 두 입력의 반영 경로는 다시 갈린다. 비제어 input은 ref에 값을 써 화면을 맞추고, 제어 컴포넌트는 값 구독 알림을 받아 다음 렌더의 value prop이 바뀐다. 둘 다 같은 reset 결과를 보지만 화면으로 전달하는 방식이 다르다.
-
-이 관계를 이해하면 “Controller를 쓰면 폼이 완전히 제어 방식으로 바뀐다”는 오해를 피할 수 있다. 입력 하나의 계약을 바꾸는 것이며 다른 등록 입력까지 value prop을 받게 만드는 것은 아니다. 폼 전체의 저장소와 각 입력의 표시 방식은 다른 층이다.
-
-## prop 이름을 바꾸는 것만으로 충분하지 않은 경우
-
-커스텀 선택기가 onSelect에서 전체 option 객체를 반환하지만 폼에는 ID만 저장하고 싶을 수 있다. 이때 onChange를 그대로 연결하면 객체 전체가 values에 들어간다. 어댑터에서 option.id를 추출하거나, 반대로 저장된 ID를 UI가 요구하는 option 객체로 찾아 주는 변환이 필요하다.
-
-이 변환은 4장의 DOM 문자열 변환과 목적이 다르다. UI의 표현 모델과 폼의 도메인 모델을 연결하는 작업이다. 어느 쪽 값이 기본값이고 dirty 비교 기준인지도 함께 정해야 한다. UI가 매 렌더 새 option 객체를 만들더라도 폼이 안정적인 ID만 저장하면 비교 의미가 단순해질 수 있다.
-
-날짜 선택기도 비슷하다. 컴포넌트가 Date를 반환하는지 날짜 문자열을 반환하는지, 비어 있을 때 null인지 undefined인지 확인해야 한다. 타입을 맞추기 위해 assertion만 추가하면 런타임 계약은 바뀌지 않는다. 어댑터의 작은 함수가 실제 변환을 수행하고 그 결과를 테스트해야 한다.
-
-다중 선택은 배열의 순서가 의미 있는지까지 결정할 수 있다. 선택 순서와 정렬된 ID 목록을 같은 값으로 볼지에 따라 dirty 결과가 달라진다. 폼 라이브러리가 외부 UI의 도메인 의미를 자동으로 추측할 수는 없다.
-
-## 함수와 객체의 안정성을 별도로 본다
-
-원본은 onChange, onBlur, ref에 useCallback을 사용하고 field 객체도 useMemo로 구성한다. 이는 값 변화와 관계없는 함수 참조 변경을 줄여 외부 컴포넌트의 최적화와 연결될 수 있다. 하지만 메모이제이션은 값 갱신을 멈추기 위한 장치가 아니다.
-
-미니는 읽기 쉬운 함수 리터럴을 반환하므로 렌더마다 참조가 바뀔 수 있다. 단순 FakeInput에서는 문제가 없지만, 외부 UI가 콜백 identity를 effect 의존성으로 사용한다면 추가 작업이 생길 수 있다. 제품용 어댑터에서는 실제 소비자 계약을 보고 안정화할 수 있다.
-
-안정화할 때는 name과 control이 바뀌면 새 대상을 사용해야 한다. 의존성을 비워 오래된 이름을 캡처하면 콜백 참조는 안정적이지만 잘못된 필드를 수정한다. 함수 참조의 안정성보다 대상의 정확성이 우선이다.
-
-ref 콜백도 마찬가지다. null 처리와 새 핸들 연결이 정확해야 하고, 이전 필드의 focus 함수를 계속 보관하면 다른 입력으로 포커스를 보낼 수 있다. UI에서 이름이 동적으로 바뀌는 사례는 값 구독뿐 아니라 핸들러와 ref의 이름 캡처도 함께 확인해야 한다.
-
-## 제어 입력 테스트가 놓치기 쉬운 실패
-
-첫 번째 실패는 코어 값만 맞고 UI의 value prop이 갱신되지 않는 경우다. onChange를 코어에 연결했지만 useWatch 구독이 없으면 사용자가 입력한 문자가 제어값에 의해 되돌아갈 수 있다. 테스트에서 getValues만 검사하면 화면 문제를 놓칠 수 있다.
-
-두 번째 실패는 화면만 바뀌고 코어가 이전 값을 가진 경우다. 커스텀 UI 내부 state가 입력을 표시하지만 onTextChange가 field.onChange로 연결되지 않았을 수 있다. 화면 문자열과 제출값을 함께 검사해야 한다.
-
-세 번째 실패는 입력과 제출은 되지만 blur가 전달되지 않는 경우다. touched 표시나 onTouched 검증이 실패한다. 네 번째는 ref가 잘못 연결되어 오류 포커스만 실패하는 경우다. 실습의 통합 테스트는 이 네 계약 중 값, blur, focus를 실제 DOM 사건으로 확인한다.
-
-오류 표시까지 포함한 제품 테스트에서는 사용자에게 표시되는 메시지와 입력의 연결도 확인할 수 있다. 다만 이 부는 특정 디자인 시스템의 접근성 속성 계약을 구현하는 장이 아니므로 FakeInput의 최소 이름과 실제 포커스 결과에 집중한다.
-
-## Controller 래퍼를 직접 만든다면
-
-useMiniController 결과를 render 함수에 넘기는 얇은 컴포넌트를 추가하는 것은 가능하다. 이때 새로운 register나 useWatch 로직을 컴포넌트 안에 다시 작성하지 않는다. 훅을 한 번 호출하고 그 결과를 전달하면 된다.
-
-래퍼가 짧다는 이유로 중요하지 않은 API인 것은 아니다. 훅 호출 규칙을 사용자가 직접 다루지 않고 JSX 안에서 연결을 표현하게 해 줄 수 있다. 반대로 재사용 입력 컴포넌트를 만들 때는 훅 형태가 더 자연스러울 수 있다. 공개 사용 방식이 달라도 핵심 동작은 하나로 유지한다.
-
-## 핸들러의 프로미스를 다루는 경계
-
-원본 useController의 onChange는 등록 핸들러의 결과를 반환한다. 검증이 비동기일 수 있으므로 호출자가 완료를 관찰할 수 있는 반환값이 생긴다. 미니 field.onChange도 async change의 프로미스를 반환한다.
-
-React의 일반 이벤트 사용에서는 반환된 프로미스를 화면 코드가 직접 await하지 않을 수 있다. 하지만 테스트나 명시적인 프로그램 호출에서는 이 반환값을 기다려 검증 완료를 결정적으로 확인할 수 있다. 임의의 timeout보다 정확한 완료 경계다.
-
-FakeInput의 콜백 타입을 unknown 반환으로 둔 것은 UI가 그 결과의 구체적 타입을 강요하지 않기 위해서다. 이 예제의 화면 변화는 change에서 await 이전에 저장되고, 테스트는 제출이나 직접 검증 호출의 프로미스를 기다린다. 비동기 실패를 처리하는 제품 UI라면 오류 전달 경계도 명시해야 한다.
-
-입력 컴포넌트가 onChange 결과를 자체적으로 사용한다면 그 계약을 확인해야 한다. 모든 UI 라이브러리가 같은 이벤트·반환값 규칙을 가진다고 가정하지 않는다. 폼 어댑터는 이름만 연결하는 코드가 아니라 값과 사건, 완료 의미를 번역하는 경계다.
-
-## fieldState와 formState를 섞지 않는다
-
-fieldState.isDirty는 해당 이름이 dirtyFields에 표시되어 있는지 나타낸다. formState.isDirty는 폼 전체 비교 결과다. 한 필드가 깨끗해도 다른 필드가 바뀌어 전체 폼이 dirty일 수 있다. 같은 단어가 붙어 있어도 범위가 다르다.
-
-오류도 특정 필드의 error와 폼 전체 errors 트리를 구분한다. 커스텀 입력 컴포넌트에는 자기 오류만 전달하면 재사용이 쉬워진다. 전체 폼 구조를 입력 UI가 알아야 하는 결합을 줄일 수 있다.
-
-미니는 lookupError를 사용하므로 부모 오류를 관련 필드 오류로 돌려줄 수 있지만, 표시 위치를 자동으로 정하지는 않는다. 부모 그룹 아래 메시지를 한 번 보여 줄지 각 자식에 표시할지는 화면의 책임이다. 어댑터가 제공하는 정보와 UI가 선택하는 표현을 분리하면 같은 코어를 여러 입력 디자인에 사용할 수 있다.
-
-## 원본과의 차이
-
-- 미니는 fieldState의 세 상태를 즉시 읽어 구독하며 원본처럼 각 fieldState getter까지 지연하지 않는다.
-- disabled, shouldUnregister, defaultValue 우선순위, null 조상 처리와 전체 수명 분기는 생략한다.
-- ref는 focus 능력만 연결한다. select와 native validation 명령은 없다.
-- field 콜백과 객체의 메모이제이션을 원본 수준으로 세밀하게 맞추지 않는다.
-- 별도 Controller 컴포넌트는 만들지 않고 useMiniController와 가짜 UI를 직접 연결한다.
-
-## 정리와 연습
-
-제어 컴포넌트 지원은 별도의 폼 엔진이 아니라 계약 번역이다. 값 구독을 value prop에 연결하고 변경·blur·ref를 코어로 돌려주면 같은 저장소와 검증 정책을 사용할 수 있다. 입력 화면이 바뀌는 것뿐 아니라 touched와 포커스까지 확인해야 통합을 증명할 수 있다.
-
-1. FakeInput의 onLeave 연결을 제거하고 onTouched 모드 테스트를 작성하라. 해답 방향은 값 전달과 상호작용 종료가 별도 계약이라는 점이다.
-2. 문자열 대신 `{ id, label }`을 반환하는 선택 컴포넌트를 연결하라. 해답 방향은 저장할 도메인 값과 UI 표시값을 어댑터에서 분리하는 것이다.
-3. ref가 focus만 가진 핸들을 반환하도록 바꾸고 실패 포커스를 검사하라. 해답 방향은 DOM 참조 자체보다 필요한 능력의 계약이다.
-4. fieldState를 원본처럼 getter로 바꾸려면 어떤 렌더 횟수 테스트를 추가해야 하는지 설계하라. 해답 방향은 읽지 않은 상태 변화에 반응하지 않는다는 관찰이다.
+제가 이 어댑터에서 배운 점은 입력 방식이 달라도 코어의 책임을 다시 만들 필요가 없다는 것입니다. 차이는 경계에서 번역하고, 값과 검증의 규칙은 한곳에 남길 수 있습니다. 마지막 장에서는 같은 입력이 배열에서 다른 위치로 이동하는 경우를 읽겠습니다. 값의 주소와 컴포넌트의 정체성이 갈라지는 순간입니다.

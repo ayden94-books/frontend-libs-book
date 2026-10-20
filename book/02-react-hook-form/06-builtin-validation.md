@@ -1,189 +1,343 @@
-# 6장. 검증 규칙을 오류 데이터로 바꾼다
+# 6장. 검증은 false를 반환하는 일보다 큽니다
 
-이 장의 질문은 “여러 검증 규칙을 한 필드에 붙였을 때 어떤 오류를 어떤 순서로 돌려줄 것인가”다. 검증(validation)은 true나 false를 계산하는 함수 하나로 끝나지 않는다. 빈 값의 의미, 메시지의 저장 위치, 규칙의 우선순위, 여러 실패의 수집, 비동기 결과를 함께 설계해야 한다.
+빈 입력에 필수 규칙과 최소 길이를 함께 붙이면 오류는 몇 개여야 할까요? 비밀번호에 여러 규칙이 있다면 첫 실패만 보여 주는 편이 나을까요, 실패한 조건을 전부 보여 주는 편이 나을까요? 저는 검증 코드를 읽을 때 조건식보다 이런 반환 정책이 더 중요하다는 것을 자주 느낍니다. 같은 값을 검사해도 결과를 어떻게 모으느냐에 따라 화면이 받는 정보가 달라지기 때문입니다.
 
-## 오류는 문자열 하나보다 많은 정보다
+React Hook Form의 내장 필드 검증은 `src/logic/validateField.ts`에 모여 있습니다. 파일은 필수 여부, 범위, 길이, 패턴, 사용자 검증 순으로 내려갑니다. 그러나 조건을 차례대로 실행하는 것만으로 끝나지 않습니다. 입력 종류별 빈 값, 오류 메시지의 정규화, 여러 실패의 누적, 네이티브 오류 표시가 같은 흐름에 들어 있습니다. 이번 장에서는 그 경계를 나누어 읽겠습니다.
 
-이메일 입력에 required와 pattern을 붙인다고 하자. 빈 값에서는 “필수 입력”을 보여 주고, 내용은 있지만 형식이 틀리면 “이메일 형식”을 보여 주고 싶다. 화면이 문자열만 받으면 어느 규칙이 실패했는지 알기 어렵다. 오류의 종류와 메시지를 분리하면 UI가 종류에 따라 아이콘이나 도움말을 다르게 표시할 수도 있다.
+## 검증 대상은 값 하나보다 많은 정보입니다
 
-미니 구현의 `FieldError`는 `type`, `message`, 선택적인 `types`를 가진다. `type`은 대표 실패 규칙이고, `types`는 모든 실패를 수집할 때 규칙별 결과를 담는다. DOM ref는 넣지 않는다. 포커스는 별도 등록 맵에서 찾기 때문이다. 원본은 오류에 ref를 함께 넣는 경로가 있으므로 오류 객체의 정확한 전체 모양은 같지 않다.
-
-검증기는 오류를 계산하고, 코어는 그 오류를 errors 트리의 올바른 경로에 넣는다. 검증기 안에서 React 상태를 갱신하지 않는다. 이 경계를 지키면 같은 규칙을 제출, blur, 수동 trigger에서 재사용할 수 있고, 언제 검증할지의 정책을 다음 장으로 분리할 수 있다.
-
-## 규칙의 값과 메시지를 먼저 정규화한다
-
-`minLength: 3`과 `minLength: { value: 3, message: '세 글자 이상' }`은 같은 조건에 다른 메시지 정보를 더한 표현이다. 각 검증 분기에서 두 모양을 반복해서 처리하면 규칙이 늘어날수록 코드가 지저분해진다. 입구에서 `{ value, message }`로 정규화(normalization)하면 조건 비교 부분을 단순하게 유지할 수 있다.
-
-원본 [`src/logic/getValueAndMessage.ts` L1-L12](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getValueAndMessage.ts#L1-L12)는 객체형 규칙과 원시 규칙을 구분한다. 정규식도 객체라는 점 때문에 RegExp를 규칙 포장 객체로 잘못 해석하지 않도록 한다.
-
-`labs/02-react-hook-form/mini/validation.ts`
+함수는 등록된 필드, 비활성화된 이름 집합, 전체 폼 값, 모든 규칙을 검사할지 여부를 받습니다. DOM 참조와 규칙은 `field._f`에서 꺼내고 실제 입력값은 전체 값 트리에서 이름으로 찾습니다. 필드 메타데이터와 값 저장소가 다른 이유가 검증에서도 드러납니다. 같은 문자열이라도 어떤 입력에서 왔고 어떤 규칙을 가졌는지에 따라 해석이 달라집니다.
 
 ```ts
-function normalize<T>(rule: Rule<T> | undefined): { value: T | undefined; message: string } {
-  return rule && typeof rule === 'object' && 'value' in rule
-    ? rule : { value: rule as T | undefined, message: '' }
+// =======================
+// 예제 6.1: 마운트와 비활성화 상태를 확인 (src/logic/validateField.ts 57~61행)
+// =======================
+  const inputValue: NativeFieldValue = get(formValues, name);
+  if (!mount || disabledFieldNames.has(name)) {
+    return {};
+  }
+  const inputRef: HTMLInputElement = refs ? refs[0] : (ref as HTMLInputElement);
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L57-L61)
+
+마운트되지 않았거나 disabled 집합에 있는 이름은 빈 오류 객체를 반환합니다. 값이 저장되어 있다는 사실만으로 모든 필드를 검사하지 않습니다. 화면에서 잠시 사라져 값은 남아 있는 필드와 현재 검사할 필드를 구분할 수 있습니다. 이때 빈 객체는 해당 필드 검증에서 새 오류가 없다는 결과이지, 폼 전체의 기존 오류를 모두 지우라는 명령은 아닙니다.
+
+그룹 입력에서는 첫 참조를 `inputRef`로 사용합니다. 필수 오류의 참조와 네이티브 유효성 표시 등에 실제 입력 요소가 필요하기 때문입니다. 대표 `ref`가 종류와 이름만 담는 그룹 메타데이터일 수 있다는 사실을 앞 장에서 봤습니다. 검증은 값의 계산뿐 아니라 오류를 어느 입력과 연결할지도 준비합니다.
+
+이 함수는 리액트 상태를 직접 갱신하지 않습니다. 반환된 오류를 코어가 오류 트리에 배치하고 알립니다. 그렇지만 완전히 부수 효과 없는 순수 함수라고 부를 수도 없습니다. 네이티브 검증 옵션을 켜면 DOM의 `setCustomValidity`와 `reportValidity`를 호출합니다. 테스트 경계를 정할 때 이 선택적 부수 효과를 구분해야 합니다.
+
+## 빈 값은 입력 종류마다 다릅니다
+
+```ts
+// =======================
+// 예제 6.2: 빈 값과 오류 누적 함수 준비 (src/logic/validateField.ts 77~93행)
+// =======================
+  const error: InternalFieldErrors = {};
+  const isRadio = isRadioInput(ref);
+  const isCheckBox = isCheckBoxInput(ref);
+  const isRadioOrCheckbox = isRadio || isCheckBox;
+  const isEmpty =
+    ((valueAsNumber || isFileInput(ref)) &&
+      isUndefined(ref.value) &&
+      isUndefined(inputValue)) ||
+    (isHTMLElement(ref) && ref.value === '' && !_c) ||
+    inputValue === '' ||
+    (Array.isArray(inputValue) && !inputValue.length);
+  const appendErrorsCurry = appendErrors.bind(
+    null,
+    name,
+    validateAllFieldCriteria,
+    error,
+  );
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L77-L93)
+
+`isEmpty`는 단순한 `!inputValue`가 아닙니다. 숫자 변환이나 파일 입력에서 값이 없는 경우, 실제 입력 DOM의 빈 문자열, 저장된 빈 문자열, 빈 배열을 각각 확인합니다. 숫자 0을 빈 값으로 처리하지 않으면서 입력하지 않은 상태를 표현하려면 이런 구분이 필요합니다.
+
+특히 DOM 값이 빈 문자열인 조건에는 `!_c`가 붙어 있습니다. 뒤에서 읽을 제어 컴포넌트 연결은 이 표시를 사용합니다. 제어 입력에서는 코어가 가진 값과 DOM 참조에 보이는 값의 관계가 일반 비제어 입력과 다를 수 있으므로, DOM의 빈 문자열만으로 값의 부재를 판단하지 않는 경계입니다. 내부 표시 하나도 다른 연결 방식과 함께 읽어야 의미가 보입니다.
+
+체크박스와 라디오는 이 `isEmpty`만으로 끝나지 않습니다. required 분기에서 앞 장의 `getCheckboxValue`와 `getRadioValue`가 반환하는 선택 유효성을 봅니다. 선택된 값이 없는 상태를 각 입력 종류에 맞게 해석하는 것입니다. 텍스트의 빈 문자열과 라디오의 null을 무리하게 같은 자료형으로 바꾸지 않습니다.
+
+`appendErrorsCurry`는 현재 이름, 전체 규칙 수집 여부, 현재 오류 객체를 미리 묶습니다. 뒤의 각 규칙은 자기 종류와 메시지만 전달하면 됩니다. 모든 규칙이 전체 폼의 오류 구조를 다시 이해할 필요는 없습니다. 누적 정책을 작은 함수 하나에 모아 두고 개별 검증 분기는 실패 조건에 집중합니다.
+
+## 규칙값과 메시지를 한 모양으로 맞춥니다
+
+```ts
+// =======================
+// 예제 6.3: 짧은 규칙과 메시지 포함 규칙의 정규화 (src/logic/getValueAndMessage.ts 5~11행)
+// =======================
+export default (validationData?: ValidationRule) =>
+  isObject(validationData) && !isRegex(validationData)
+    ? validationData
+    : {
+        value: validationData,
+        message: '',
+      };
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getValueAndMessage.ts#L5-L11)
+
+`minLength: 3`과 `minLength: { value: 3, message: '세 글자 이상' }`은 같은 제한을 다른 형태로 전달합니다. 원본은 객체 형태라면 그대로 쓰고, 단순 값이라면 `value`와 빈 메시지를 가진 객체로 감쌉니다. 이후 규칙 코드는 두 입력 형식을 매번 분기하지 않아도 됩니다.
+
+정규식은 객체이지만 예외입니다. `pattern: /.../`을 이미 정규화된 규칙 객체라고 취급하면 `value`를 찾을 수 없습니다. 그래서 `isRegex`를 제외합니다. “객체면 설정 객체입니다”라는 판별은 실제 입력에 객체값 자체가 들어올 때 불충분하다는 것을 보여 줍니다.
+
+required 문자열은 `validateField`에서 별도로 정규화합니다. 비어 있지 않은 메시지 문자열을 전달하면 규칙을 켜면서 그 문자열을 오류 메시지로 사용합니다. 이 편의 표기와 일반적인 숫자·정규식 규칙의 정규화가 같은 함수 하나로 모두 처리되는 것은 아닙니다. 입력 형식이 비슷해 보여도 각 규칙의 의미가 다르기 때문입니다.
+
+이 단계에서 메시지가 없다는 사실은 검증이 없다는 뜻이 아닙니다. `required: true`나 `minLength: 3`도 오류 종류를 만들 수 있습니다. 화면이 메시지 문자열의 truthiness만으로 오류 유무를 판단하면 메시지 없는 실패를 놓칩니다. 오류 객체의 존재와 메시지의 내용은 별도 정보입니다.
+
+## required가 먼저 실행되는 까닭
+
+```ts
+// =======================
+// 예제 6.4: 필수 규칙과 첫 오류 반환 (src/logic/validateField.ts 110~135행)
+// =======================
+  if (
+    isFieldArray
+      ? !Array.isArray(inputValue) || !inputValue.length
+      : required &&
+        ((!isRadioOrCheckbox && (isEmpty || isNullOrUndefined(inputValue))) ||
+          (isBoolean(inputValue) && !inputValue) ||
+          (isCheckBox && !getCheckboxValue(refs).isValid) ||
+          (isRadio && !getRadioValue(refs).isValid))
+  ) {
+    const { value, message } = isString(required)
+      ? { value: !!required, message: required }
+      : getValueAndMessage(required);
+
+    if (value) {
+      error[name] = {
+        type: INPUT_VALIDATION_RULES.required,
+        message,
+        ref: inputRef,
+        ...appendErrorsCurry(INPUT_VALIDATION_RULES.required, message),
+      };
+      if (!validateAllFieldCriteria) {
+        setCustomValidity(message);
+        return error;
+      }
+    }
+  }
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L110-L135)
+
+required는 빈 값과 null 또는 undefined, false인 boolean, 선택되지 않은 그룹 입력을 다룹니다. 배열 루트라면 배열 여부와 길이를 먼저 봅니다. 그다음 실제 required 규칙값이 켜져 있는지 확인해 오류를 만듭니다. 단순히 값이 빈 배열이라는 이유만으로 모든 필드 배열이 필수라는 뜻은 아닙니다. 오류 생성 조건의 안쪽 규칙값까지 읽어야 합니다.
+
+오류에는 `type`, `message`, `ref`가 들어갑니다. 여기에 필요하면 누적된 `types`가 더해집니다. 오류 문자열 하나만 반환하지 않는 이유는 화면 표시 외에도 규칙 종류를 구분하고 입력으로 포커스를 옮겨야 하기 때문입니다. 오류 데이터는 검증과 UI 사이의 계약입니다.
+
+모든 규칙을 수집하지 않는다면 여기서 바로 반환합니다. 빈 필드에 대해 길이와 패턴까지 계속 검사할 필요가 없습니다. 첫 오류 정책은 단지 마지막에 배열에서 첫 항목을 고르는 방식이 아니라, 뒤의 작업 자체를 중단하는 방식입니다. 사용자 검증이 비동기라면 수행할 작업량에도 차이가 생깁니다.
+
+그렇다고 `criteriaMode: 'all'`이면 모든 규칙이 무조건 실패 결과를 내는 것은 아닙니다. 뒤의 길이와 패턴 분기는 `!isEmpty`를 조건으로 갖습니다. 빈 선택 필드에 최소 길이만 주었다고 required와 같은 의미가 되지 않습니다. 모든 오류 수집은 적용 가능한 규칙의 실패를 모으는 정책이지, 규칙의 적용 조건을 없애는 정책이 아닙니다.
+
+실습은 이 차이를 별도 사례로 확인합니다. 빈 문자열에 `minLength`만 둔 필드는 통과하고, required를 더하면 실패해야 합니다. 검증 규칙을 API 문서의 이름만 보고 조합하는 대신, 각 규칙이 어떤 값 영역에서 실행되는지 확인하는 것입니다.
+
+## 범위 비교는 숫자 하나의 문제가 아닙니다
+
+`min`과 `max`는 빈 값이 아닐 때 실행됩니다. 먼저 숫자로 비교할 수 있는 값인지 확인하고, DOM의 `valueAsNumber` 또는 입력값의 숫자 변환 결과를 사용합니다. 숫자 0도 실제 값이므로 null이나 undefined와 다른 조건으로 다룹니다. 숫자로 보이지 않는 값은 날짜·시간 쪽 분기로 이어집니다.
+
+날짜 비교에서는 `valueAsDate`가 있으면 사용하고, 아니면 입력값에서 날짜를 만듭니다. 시간 입력은 같은 날의 시간으로 변환해 비교하고, 주 입력은 문자열 비교를 사용하는 별도 분기가 있습니다. “최솟값보다 작은가”라는 한 문장 뒤에 입력 종류별 해석이 숨어 있습니다. 폼 검증기가 HTML 입력의 모델과 연결되어 있다는 증거입니다.
+
+이 분기들을 일반적인 데이터 검증 엔진처럼 확대해서 읽을 필요는 없습니다. 브라우저 입력을 다루는 내장 규칙의 범위에서 선택한 해석입니다. 서버 DTO나 도메인 객체의 복잡한 범위 규칙을 공유하려면 다음 리졸버 장의 스키마 경계가 더 적합할 수 있습니다. 내부 규칙과 외부 스키마는 같은 문제를 완전히 같은 방식으로 해결하지 않습니다.
+
+범위 초과가 발견되면 `getMinMaxMessage`가 어느 종류의 실패인지 정합니다. 최대와 최소 조건을 검사하는 방식과 대표 메시지 선택은 일관되어야 합니다. 서로 모순된 제한을 동시에 주는 구성까지 좋은 사용자 경험으로 자동 변환해 주지는 않습니다. 규칙의 유효한 조합을 정하는 책임도 호출자에게 있습니다.
+
+## 길이는 문자열과 필드 배열에서 읽습니다
+
+```ts
+// =======================
+// 예제 6.5: 길이 규칙의 적용 대상과 경계 비교 (src/logic/validateField.ts 197~222행)
+// =======================
+  if (
+    (maxLength || minLength) &&
+    !isEmpty &&
+    (isString(inputValue) || (isFieldArray && Array.isArray(inputValue)))
+  ) {
+    const maxLengthOutput = getValueAndMessage(maxLength);
+    const minLengthOutput = getValueAndMessage(minLength);
+    const exceedMax =
+      !isNullOrUndefined(maxLengthOutput.value) &&
+      inputValue.length > +maxLengthOutput.value;
+    const exceedMin =
+      !isNullOrUndefined(minLengthOutput.value) &&
+      inputValue.length < +minLengthOutput.value;
+
+    if (exceedMax || exceedMin) {
+      getMinMaxMessage(
+        exceedMax,
+        maxLengthOutput.message,
+        minLengthOutput.message,
+      );
+      if (!validateAllFieldCriteria) {
+        setCustomValidity(error[name]!.message);
+        return error;
+      }
+    }
+  }
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L197-L222)
+
+길이 검사는 값이 비어 있지 않고, 문자열이거나 필드 배열인 배열일 때 수행합니다. 임의의 객체에 `length` 속성이 있다고 모두 길이 필드로 취급하지 않습니다. 입력의 의미를 알고 있는 분기입니다. 일반적인 숫자값에 `minLength`를 붙이는 것으로 숫자의 자릿수를 검사할 수 있다고 기대하면 안 됩니다.
+
+비교는 최소보다 작거나 최대보다 큰 경우의 실패입니다. 경계값 자체는 허용됩니다. 테스트에서는 길이가 정확히 제한과 같은 문자열, 하나 짧은 문자열을 구분하면 규칙의 포함 관계를 확인할 수 있습니다. 흔한 정상값 하나와 실패값 하나만 고르면 경계 연산자가 잘못되어도 놓칠 수 있습니다.
+
+이 길이는 자바스크립트 문자열의 `length`입니다. 화면에서 사람이 한 글자로 느끼는 단위와 모든 경우에 같다고 보장하지 않습니다. 원본은 별도의 문자 분할 알고리즘을 사용하지 않습니다. 제품에서 사용자 인식 글자 수를 요구한다면 사용자 검증에서 그 계약을 명시해야 합니다. 이 소스에 없는 국제화 정책을 함수 이름에 덧붙이지 않아야 합니다.
+
+필드 배열의 길이 검사는 배열 루트 규칙으로 동작합니다. 개별 행의 문자열 길이와 배열의 행 개수는 서로 다른 경로의 규칙입니다. 같은 `minLength` 이름을 사용하더라도 어느 필드에 등록했는지에 따라 읽는 값이 달라집니다. 마지막 장에서 배열 루트 오류가 일반 행 오류와 다른 위치에 들어가는 이유까지 이어서 보겠습니다.
+
+## 패턴 오류도 빈 값은 건너뜁니다
+
+패턴 분기는 규칙이 있고 값이 비어 있지 않으며 문자열일 때 실행됩니다. 정규식인지 확인한 뒤 문자열의 `match` 결과로 실패를 판단합니다. 따라서 pattern은 입력이 존재한다는 조건을 대신하지 않습니다. 이메일 형식과 필수 여부를 별도 규칙으로 두는 이유가 여기에 있습니다.
+
+정규식 자체가 전달된 경우와 메시지를 포함한 객체의 `value`에 정규식이 들어 있는 경우는 앞서 본 `getValueAndMessage`를 통해 같은 모양이 됩니다. 실패하면 `pattern`이라는 종류와 메시지를 만들고, 첫 오류 정책이면 즉시 반환합니다. 앞선 길이 규칙이 먼저 실패했다면 패턴까지 도달하지 않을 수 있습니다.
+
+이 순서를 실습에서는 짧으면서 숫자가 아닌 문자열로 확인합니다. `minLength`와 숫자 패턴을 함께 등록하면 첫 오류 모드에서는 길이 오류 하나를 받고, 전체 수집 모드에서는 두 종류가 `types`에 모입니다. 규칙 선언 객체에 어떤 순서로 속성을 적었는지보다 `validateField`의 실행 순서가 우선한다는 점도 확인할 수 있습니다.
+
+## 사용자 검증은 전체 폼 값도 받습니다
+
+```ts
+// =======================
+// 예제 6.6: 사용자 검증 함수의 실행과 결과 변환 (src/logic/validateField.ts 241~258행)
+// =======================
+  if (validate) {
+    if (isFunction(validate)) {
+      const result = await validate(inputValue, formValues);
+      const validateError = getValidateError(result, inputRef);
+
+      if (validateError) {
+        error[name] = {
+          ...validateError,
+          ...appendErrorsCurry(
+            INPUT_VALIDATION_RULES.validate,
+            validateError.message,
+          ),
+        };
+        if (!validateAllFieldCriteria) {
+          setCustomValidity(validateError.message);
+          return error;
+        }
+      }
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L241-L258)
+
+사용자 함수에는 현재 필드값과 전체 폼 값이 함께 전달됩니다. 비밀번호 확인처럼 다른 필드와 비교하는 규칙을 표현할 수 있습니다. 함수 결과는 `await`하므로 동기 반환과 프로미스 반환이 같은 흐름에 들어옵니다. 함수가 비동기라고 별도의 필드 API를 사용할 필요는 없습니다.
+
+하지만 전체 폼 값을 받을 수 있다는 사실이 다른 필드가 바뀔 때 이 검증이 자동으로 항상 다시 실행된다는 뜻은 아닙니다. 어떤 사건에서 어떤 이름을 검증할지는 코어가 결정하고, 필요하면 의존성이나 명시적인 `trigger`를 사용합니다. 검증 함수가 읽을 수 있는 데이터와 검증 스케줄의 범위는 별개입니다. 다음 장에서 시점 정책을 따로 읽는 이유입니다.
+
+```ts
+// =======================
+// 예제 6.7: 사용자 반환값을 오류로 해석 (src/logic/getValidateError.ts 5~21행)
+// =======================
+export default function getValidateError(
+  result: ValidateResult,
+  ref: Ref,
+  type = 'validate',
+): FieldError | void {
+  if (
+    isString(result) ||
+    (Array.isArray(result) && result.every(isString)) ||
+    (isBoolean(result) && !result)
+  ) {
+    return {
+      type,
+      message: isString(result) ? result : '',
+      ref,
+    };
+  }
 }
 ```
 
-미니 구현은 `value` 속성의 존재로 포장 객체를 구분한다. 타입 계약이 허용하는 규칙 입력만 받으므로 임의의 외부 객체 검증까지 이 함수에 추가하지 않는다. Zod 같은 외부 스키마는 다음 별도 어댑터에서 연결한다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getValidateError.ts#L5-L21)
 
-required의 문자열은 특별하다. 문자열 자체가 조건값이 아니라 메시지로 쓰인다. 비어 있지 않은 문자열이면 required를 활성화하고 그 문자열을 메시지로 사용한다. 다른 규칙의 문자열을 무조건 같은 방식으로 해석하면 안 된다. min/max의 문자열은 날짜나 숫자 경계값일 수 있다.
+문자열, 문자열 배열, false는 실패로 해석합니다. 문자열은 메시지가 되고, false처럼 메시지가 없는 실패는 빈 문자열 메시지를 갖습니다. `undefined`와 true는 오류를 만들지 않습니다. 일반적인 truthy/falsy 규칙보다 구체적인 반환 계약이므로, 검증 함수가 무심코 반환한 값이 어떤 의미가 되는지 확인해야 합니다.
 
-## 빈 값은 규칙마다 다르게 관여한다
+특히 빈 문자열도 문자열이므로 오류 결과가 될 수 있습니다. “메시지가 비었으니 성공입니다”라는 해석은 이 함수와 다릅니다. 실패 여부와 표시할 문구를 나누어야 하는 이유가 다시 드러납니다. 문자열 배열은 실패로 인식되지만 대표 `message`는 문자열일 때만 그대로 들어갑니다. 배열의 모든 메시지를 화면에 어떻게 보여 줄지는 별도 데이터 경로를 확인해야 합니다.
 
-필수 여부와 형식 검증을 분리해야 선택 입력을 만들 수 있다. 필수가 아닌 빈 이메일에 pattern 오류를 띄우면 사용자는 값을 넣지 않아도 되는지 알 수 없다. 따라서 빈 값에서 범위, 길이, pattern을 건너뛰고 required가 그 비어 있음을 판단하도록 하는 정책이 필요하다.
+사용자 함수가 예외를 던지는 경우는 false를 반환하는 경우와 같지 않습니다. 이 함수 주변에는 모든 예외를 필드 오류로 바꾸는 catch가 없습니다. 검증 실패와 실행 실패는 다른 흐름입니다. 네트워크 요청을 포함한 검증을 작성한다면 어떤 실패를 사용자 오류 문자열로 돌릴지 호출자 코드에서 정해야 합니다.
 
-미니 구현에서 빈 값은 null, undefined, 빈 문자열, 길이 0인 배열이다. required는 false boolean도 실패로 본다. 숫자 0은 빈 값이 아니므로 required를 통과할 수 있다. `if (!value)`만 사용하면 0까지 실패시키는 흔한 오류가 생긴다.
+## 이름 붙인 검증들은 순서대로 실행됩니다
 
-원본 [`src/logic/validateField.ts` L42-L128](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L42-L128)는 이보다 풍부한 정보를 사용한다. 등록 여부와 disabled 필드를 먼저 확인하고, 실제 HTMLElement의 빈 문자열, 파일 입력, valueAsNumber, 라디오·체크박스의 유효 선택 상태를 고려한다.
+`validate`에 객체를 전달하면 각 키가 오류 종류의 이름이 됩니다. 원본은 `for...in`으로 순회하면서 각 함수를 `await`합니다. 모든 함수를 한 번에 `Promise.all`로 실행하는 구조가 아닙니다. 첫 오류 정책에서는 앞선 실패가 나오면 나머지 검증을 중단할 수 있어야 하기 때문입니다.
 
-특히 숫자 input의 빈 문자열은 저장 단계에서 NaN이 될 수 있다. 저장값만 보면 사용자가 칸을 비운 것인지 숫자가 아닌 문자열을 넣은 것인지 구분하기 어렵다. 원본은 ref의 값과 입력 종류를 함께 읽는다. 미니 검증기는 DOM을 받지 않으므로 이 세부 의미를 완전히 재현하지 않는다. 이는 버그를 숨기는 말이 아니라 명시한 지원 경계다.
+전체 수집 모드에서는 뒤의 검증도 계속 실행하고 오류를 누적합니다. 따라서 규칙 수와 비동기 작업의 순서가 비용에 영향을 줍니다. 빠른 로컬 검사 뒤에 느린 검사를 배치하면 첫 오류 모드에서 불필요한 요청을 줄일 수 있지만, 이 선택은 실제 규칙의 의미와 함께 판단해야 합니다. 단순히 함수 목록이라는 이유만으로 병렬 작업이라고 생각하면 안 됩니다.
 
-등록된 필드가 비활성화되었을 때 검증하지 않는 원본 분기도 같은 맥락이다. 규칙 객체가 존재한다는 이유만으로 항상 실행하는 것은 아니다. 우리의 순수 검증 함수는 값과 규칙만 받으며, 폼 전체의 등록 수명과 disabled 정책은 제한적으로만 다룬다.
+검증 함수들은 같은 현재값과 전체 폼 값을 받습니다. 앞 검증의 변환 결과를 다음 검증에 넘기는 파이프라인은 아닙니다. 값 변환은 앞 장의 수집 단계나 다음 장의 resolver 출력 계약에서 별도로 다룹니다. 검증 함수에서 원본 값을 제자리 수정하는 식으로 다음 검증에 영향을 주면 이 읽기 모델이 흐려집니다.
 
-## 규칙의 순서와 첫 오류
+실습에서는 두 개의 이름 붙인 함수를 사용하고, 첫 함수가 실패했을 때 두 번째 함수의 호출 여부를 비교합니다. 반환된 오류만 보면 우연히 같은 결과가 나와도 실행 정책이 달라질 수 있으므로 콜백 실행 순서도 필요한 범위에서 확인합니다. 시간 지연을 넣지 않고 프로미스 반환을 직접 기다리면 결정적으로 검증할 수 있습니다.
 
-미니 검증기는 required, min/max, 길이, pattern, 사용자 validate 순으로 실행한다. 첫 오류만 필요한 모드에서는 실패를 발견하자마자 반환한다. 이 순서는 UI에서 어떤 메시지를 먼저 보여 줄지 결정하므로 관찰 가능한 계약이다.
-
-원본 [`validateField.ts` L100-L286](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L100-L286)에서도 규칙별 실패와 조기 반환이 반복된다. 단순히 규칙들을 객체 키 순서대로 순회하는 구조가 아니다. built-in 규칙의 우선순위가 함수 구조에 들어 있다.
-
-동시에 `criteriaMode: 'all'`이면 첫 실패에서 멈추지 않아야 한다. 대표 오류와 전체 오류 모음을 분리하면 이 요구를 표현하기 쉽다. 대표 type과 message는 첫 실패를 유지하고, `types`에 뒤 실패를 더한다.
-
-`labs/02-react-hook-form/mini/validation.ts`
+## criteriaMode는 오류의 자료구조를 바꿉니다
 
 ```ts
-  function fail(type: string, message = '') {
-    error ??= { type, message }
-    if (criteriaMode === 'all') {
-      error.types = { ...error.types, [type]: message || true }
-    }
-    return criteriaMode !== 'all'
-  }
+// =======================
+// 예제 6.8: 대표 오류를 보존하며 types를 누적 (src/logic/appendErrors.ts 7~22행)
+// =======================
+export default (
+  name: InternalFieldName,
+  validateAllFieldCriteria: boolean,
+  errors: InternalFieldErrors,
+  type: string,
+  message: ValidateResult,
+) =>
+  validateAllFieldCriteria
+    ? {
+        ...errors[name],
+        types: {
+          ...(errors[name] && errors[name]!.types ? errors[name]!.types : {}),
+          [type]: message || true,
+        },
+      }
+    : {};
 ```
 
-반환하는 boolean은 검증 성공 여부가 아니라 “지금 조기 반환할 것인가”다. 호출부에서 `if (fail(...)) { return error }`로 사용한다. 작은 함수라도 반환값의 의미를 분명히 해야 이중 부정이나 잘못된 조건을 피할 수 있다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/appendErrors.ts#L7-L22)
 
-원본 [`src/logic/appendErrors.ts` L7-L22](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/appendErrors.ts#L7-L22)는 기존 오류와 types를 합친다. 메시지가 빈 문자열일 때 true를 넣어 “메시지가 없지만 실패했다”는 사실을 유지한다. 빈 메시지를 성공으로 오해하면 안 된다.
+전체 수집이 아니면 빈 객체를 반환합니다. 전체 수집이면 기존 오류를 펼치고 `types`에 이번 규칙을 추가합니다. 이 함수가 반환한 객체를 각 규칙의 오류 뒤에 펼치므로, 이미 존재하는 대표 오류의 정보가 보존되는 경우가 생깁니다. 객체 전개 순서를 읽지 않고 “마지막 오류가 대표입니다”라고 결론 내리면 틀릴 수 있습니다.
 
-## 수치와 날짜 범위
+`types`의 값은 메시지가 있으면 메시지이고, 없으면 true입니다. 따라서 화면은 문자열만 있다고 가정해서는 안 됩니다. 규칙이 실패했다는 표시와 사람이 읽을 문장을 함께 담을 수 있는 형태입니다. 메시지가 없는 required도 types 안에서는 실패한 규칙으로 남을 수 있습니다.
 
-min/max는 단순 숫자 비교처럼 보이지만 입력의 종류를 고려해야 한다. `'10'`과 `'2'`를 문자열 순서로 비교하면 숫자의 크기와 다르다. 원본은 숫자로 해석 가능한 값에서는 숫자 비교를 하고, 날짜나 time/week 입력에서는 별도 분기를 사용한다.
+`criteriaMode: 'all'`은 폼의 모든 필드를 검사하라는 의미도 아닙니다. 어느 필드를 검증할지는 `trigger`나 이벤트 처리의 대상 이름이 정합니다. 이 옵션은 한 필드에서 여러 규칙의 실패를 수집할지 정합니다. 필드 범위와 규칙 수집 범위를 분리하면 이름이 비슷한 옵션을 혼동하지 않을 수 있습니다.
 
-미니 구현은 숫자로 해석 가능한 값이면 Number로 비교하고, 그렇지 않으면 Date의 timestamp를 비교한다. `max`를 먼저 검사하고 실패하지 않은 경우 `min`을 확인한다. 값이 비어 있으면 범위 검사를 하지 않는다.
+원본 테스트는 실행 중 `criteriaMode`를 바꾸는 사례도 확인합니다. firstError에서 all로 바꾸면 다음 검증에 여러 종류가 모이고, 다시 firstError로 바꾸면 `types` 목록이 사라집니다. 이 옵션은 생성 시점에만 고정된 상수가 아니라 코어 옵션 갱신에서 다시 계산됩니다. 오래 살아 있는 코어가 새 정책을 반영하는 또 하나의 예입니다.
 
-이 축소 구현은 time과 week input의 원본 분기를 제공하지 않는다. 원본 [`validateField.ts` L131-L203](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/validateField.ts#L131-L203)는 time 문자열을 날짜와 연결해 비교하고 week는 형식에 맞는 비교를 한다. 입력 종류를 무시한 일반 Date 파싱이 이 모든 경우를 대신한다고 설명해서는 안 된다.
+## 검증 결과가 오류 트리에 들어가는 곳
 
-또한 파싱에 실패한 Date나 NaN을 범위 규칙만으로 모두 거부하려 하지 않는다. 데이터가 어떤 타입이어야 하는지 검증하는 책임과 최소·최대 조건을 검사하는 책임을 구분해야 한다. 더 엄격한 타입과 변환 계약이 필요하면 리졸버 스키마에 두는 선택도 있다.
+`validateField`는 `error[name]` 형태의 결과를 만듭니다. 중첩 이름이더라도 이 단계의 결과 키는 해당 이름을 나타냅니다. 코어의 `executeBuiltInValidation`이 그 결과를 받아 실제 `_formState.errors`의 중첩 경로에 `set`하거나 `unset`합니다. 검증 계산과 오류 저장 구조를 나누어 둔 것입니다.
 
-## 문자열 길이와 pattern
+코어에는 유효한지만 확인하는 모드도 있습니다. 이 경우 오류 트리 전체를 갱신하는 대신 첫 실패에서 멈춰 boolean을 얻을 수 있습니다. 오류 메시지를 새로 보여 주는 일과 제출 가능 여부를 계산하는 일은 같은 규칙을 쓰더라도 필요한 출력이 다릅니다. 모든 검증이 반드시 같은 알림과 UI 변화를 낳는다고 보면 안 됩니다.
 
-길이 검사는 문자열의 length를 사용한다. 이 길이가 사용자에게 보이는 글자 수와 항상 같은 것은 아니다. 미니 구현은 JavaScript 문자열 길이를 기준으로 하며, 문자소 단위 길이 검증까지 추가하지 않는다. 그런 요구가 있으면 사용자 validate에서 명시적으로 구현하는 편이 낫다.
+비동기 결과를 기다린 뒤에는 reset 번호를 확인합니다. 이전 폼 기준에서 시작된 결과가 새 기준을 덮지 않아야 하기 때문입니다. 이 보호는 `validateField` 자체가 아니라 그 결과를 적용하는 코어에 있습니다. 계산 함수가 결과의 최신성까지 모두 알아야 하는 구조를 피하고, 상태를 적용할 권한이 있는 쪽에서 판단합니다.
 
-원본의 길이 분기는 일반 문자열과 필드 배열 상황을 구분한다. 배열 값이라고 해서 모든 배열이 자동으로 필드 배열 검증의 맥락을 가지는 것은 아니다. 미니 검증기는 DOM과 필드 배열 등록 정보를 받지 않으므로 문자열과 배열의 length를 같은 경로로 처리한다. 이 부분은 의도적으로 원본보다 넓은 단순 계약이다.
-
-pattern은 문자열에서만 실행하고, 빈 값에서는 건너뛴다. 미니는 `value.match(pattern.value)`를 사용한다. 원본도 정규식 여부를 확인하고 match 결과를 검사한다. RegExp를 규칙 포장 객체로 오해하지 않도록 정규화 단계가 먼저 필요했던 이유를 다시 확인할 수 있다.
-
-여러 실패를 수집하는 테스트에서는 짧고 숫자가 아닌 문자열에 minLength, pattern, custom validate를 함께 붙인다. 대표 type은 minLength이고, types에는 세 실패가 모두 들어 있어야 한다. 이것은 각 규칙이 개별적으로 작동한다는 것보다 더 강한 통합 계약이다.
-
-## 사용자 validate와 반환값
-
-사용자 함수는 필드 값과 전체 폼 값을 받는다. 비밀번호 확인처럼 다른 필드와 비교하는 검증을 할 수 있다. 미니의 `Validator`도 두 인수를 받는다. 다만 다른 필드가 바뀔 때 이 필드를 자동으로 다시 검증하는 의존성 등록까지 구현한 것은 아니다. 계산이 다른 값을 읽는 것과 재실행 조건을 등록하는 것은 별도 문제다.
-
-원본 [`src/logic/getValidateError.ts` L6-L22](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/getValidateError.ts#L6-L22)는 문자열, 문자열 배열, false를 오류로 해석한다. true나 undefined는 오류를 만들지 않는다. 빈 문자열도 문자열이므로 실패이되 메시지가 비어 있는 경우가 된다.
-
-문자열 배열을 돌려주면 원본의 대표 message가 그 배열을 그대로 표시하는 것은 아니다. 이 함수는 문자열일 때만 message를 문자열로 두고 나머지 오류 결과에서는 빈 메시지를 만든다. 반환 타입에 배열이 있다는 이유만으로 화면이 자동으로 여러 메시지를 나열한다고 가정하지 않는다.
-
-validate에는 함수 하나뿐 아니라 이름 붙인 함수 객체를 전달할 수 있다. `available`, `notReserved`처럼 이름을 붙이면 실패 type도 그 이름이 된다. firstError 모드에서는 앞 실패 뒤의 검증을 건너뛰고, all 모드에서는 뒤의 함수도 실행한다.
-
-## async를 별도 문법으로 만들지 않는다
-
-검증기는 사용자 함수의 결과를 `await`한다. 동기 함수가 boolean을 반환해도 await는 그 값을 처리할 수 있고, 비동기 함수가 프로미스를 반환하면 완료를 기다린다. 검증 함수 타입을 동기와 비동기로 완전히 나누지 않아도 된다.
-
-`labs/02-react-hook-form/mini/validation.ts`
+같은 입력과 규칙으로 criteriaMode만 바꿉니다. 대표 오류는 유지하면서 types의 수집 여부가 달라지는지 실제 패키지로 확인합니다.
 
 ```ts
-  const validators = typeof rules.validate === 'function' ? { validate: rules.validate } : rules.validate
-  for (const [name, validator] of Object.entries(validators ?? {})) {
-    const result = await validator(value, values)
-    if (result === false || typeof result === 'string' || (Array.isArray(result) && result.every((item) => typeof item === 'string'))) {
-      if (fail(name, typeof result === 'string' ? result : '')) { return error }
-    }
-  }
+// =======================
+// 예제 6.9: 첫 오류와 전체 오류 수집
+// labs/02-react-hook-form/06-validation/reading-validation.test.ts
+// =======================
+it.each(['firstError', 'all'] as const)('criteriaMode %s는 첫 오류와 전체 오류 수집을 구분합니다', async (criteriaMode) => {
+  const form = createFormControl({ defaultValues: { name: 'ab' }, criteriaMode })
+  form.register('name', {
+    minLength: { value: 3, message: 'short' },
+    pattern: { value: /^\d+$/, message: 'digits' },
+  })
+
+  expect(await form.trigger('name')).toBe(false)
+
+  const error = form.getFieldState('name').error
+  expect(error).toMatchObject({ type: 'minLength', message: 'short' })
+  expect(error?.types).toEqual(criteriaMode === 'all' ? { minLength: 'short', pattern: 'digits' } : undefined)
+})
 ```
 
-여기서는 이름 붙인 검증을 순서대로 기다린다. 모두를 `Promise.all`로 동시에 실행하면 firstError에서 뒤 검증을 아예 실행하지 않는 계약이 달라진다. 병렬화가 더 빨라 보이더라도 부수효과와 서버 요청 수, 대표 오류 순서를 바꾸므로 기계적으로 적용하면 안 된다.
+## 정리하면
 
-검증 프로미스가 reject되면 그것은 false를 반환한 검증 실패와 다르다. 미니 코어는 오류를 일반 필드 오류로 바꾸어 숨기지 않고 전파하며, finally에서 validating을 정리한다. 네트워크 실패를 사용자 입력 오류로 표시할지 별도 제출 오류로 표시할지는 제품에서 결정할 정책이다.
+- 내장 검증은 입력 종류와 마운트·disabled 상태를 함께 고려합니다.
+- required와 길이·패턴은 적용 조건이 다르며, 빈 선택값을 같은 방식으로 처리하지 않습니다.
+- 사용자 검증은 현재값과 전체 폼 값을 받고, 반환값을 정해진 오류 계약으로 바꿉니다.
+- `criteriaMode`는 필드 범위가 아니라 한 필드의 실패 수집 방식을 정합니다.
+- 오류 계산, 중첩 트리 반영, 오래된 비동기 결과의 차단은 서로 다른 위치에서 수행됩니다.
 
-## 원본과 비교하는 방법
-
-`validation.test.ts`는 필수, min, max, 길이, pattern의 대표 type을 표 형태 테스트로 검사한다. 비동기 테스트는 테스트가 소유한 프로미스를 만들어 검증을 시작한 뒤 resolve한다. 실제 시간이나 서버 응답 순서에 의존하지 않는다.
-
-특히 all 모드 테스트는 원본 `validateField`에 실제 input ref와 같은 값을 넘겨 비교한다. 원본 결과의 ref는 미니 오류에 없으므로 type, message, types를 비교 대상으로 뽑는다. 차이를 무시하는 것이 아니라 공통으로 약속한 결과 필드를 명확히 지정하는 것이다.
-
-원본 [`src/__tests__/logic/validateField.test.tsx` L8-L178](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/__tests__/logic/validateField.test.tsx#L8-L178)는 required의 여러 표현과 ref 상태를 검사한다. 이 테스트를 보면 `required: true`, 문자열 메시지, `{ value, message }`가 같은 기능의 여러 입력 형태라는 점을 구체적으로 확인할 수 있다.
-
-## 하나의 값이 규칙 목록을 통과하는 과정
-
-필드값이 한 글자 `a`이고 minLength, 숫자 pattern, 사용자 금지어 검증이 있다고 하자. required가 없으므로 첫 단계에서는 오류가 생기지 않는다. 값은 비어 있지 않으므로 길이 검사가 실행된다. 최소 길이에 못 미치면 minLength 오류가 만들어진다.
-
-firstError에서는 여기서 반환하므로 pattern과 사용자 검증은 실행되지 않는다. all에서는 대표 오류를 유지한 채 pattern도 검사한다. 숫자가 아니므로 두 번째 실패가 types에 추가된다. 마지막 사용자 함수가 실패 문자열을 반환하면 그 이름의 항목도 추가된다.
-
-중요한 것은 all이 규칙의 순서를 제거하는 옵션이 아니라는 점이다. 대표 오류와 실행 순서는 여전히 존재한다. 모든 결과를 모으더라도 어떤 검증이 앞인지에 따라 대표 메시지가 달라질 수 있다. 메시지 우선순위가 중요한 화면에서는 이 계약을 테스트해야 한다.
-
-빈 문자열을 같은 규칙에 넣으면 다른 경로를 따른다. 길이와 pattern은 생략되지만 사용자 validate는 실행될 수 있다. 사용자 검증은 선택 입력을 허용하려면 빈 값에 대해 직접 성공을 반환해야 할 수 있다. 내장 규칙이 빈 값을 건너뛴다는 사실을 사용자 함수에도 자동으로 적용하면 안 된다.
-
-required를 추가한 빈 문자열에서는 firstError가 필수 오류에서 멈춘다. all은 필수 오류를 기록한 뒤에도 사용자 검증으로 갈 수 있다. 따라서 서버 요청을 하는 사용자 검증을 all과 결합할 때는 빈 값이나 선행 조건 실패에서 불필요한 요청이 생기지 않도록 함수 자체의 조건을 설계할 수 있다.
-
-## 검증 결과와 오류 표시를 분리한다
-
-검증기가 errors를 만들었다고 UI가 즉시 그것을 보여 주어야 하는 것은 아니다. 화면은 touched나 제출 여부를 함께 보고 메시지 표시 시점을 정할 수 있다. 반대로 오류가 화면에 아직 보이지 않는다고 검증이 실행되지 않았다는 뜻도 아니다.
-
-이 구분이 없으면 화면 조건을 검증 함수 안에 넣기 쉽다. “아직 blur하지 않았으니 성공”처럼 반환하면 실제 유효성 계산과 표시 정책이 섞인다. 규칙 함수는 주어진 값의 결과를 계산하고, 시점 정책은 호출 여부를 정하며, UI는 표시 조건을 정하도록 나누면 같은 검증기를 여러 화면에서 사용할 수 있다.
-
-메시지 번역도 비슷하다. error.type을 기준으로 화면에서 메시지를 정할지, 규칙에 이미 번역된 message를 넣을지는 애플리케이션 선택이다. 미니 오류 구조는 둘을 분리할 자리를 제공하지만 특정 국제화 방식까지 정하지 않는다.
-
-오류가 없는 경우 undefined를 반환하는 것도 이 경계의 일부다. 빈 객체나 빈 문자열을 성공값으로 섞으면 코어가 무엇을 삭제해야 하는지 모호해진다. 검증기의 성공 표현을 하나로 정하고 코어에서 해당 오류 경로를 unset하도록 연결한다.
-
-## 비동기 함수의 비용을 다루는 위치
-
-사용자 validate가 async이면 입력마다 요청이 발생할 수 있다. 이를 줄이기 위해 검증 함수 내부에 임의의 sleep을 넣는 것은 호출 정책을 명확하게 만들지 못한다. onBlur를 선택하거나 별도의 지연 실행 정책을 두는 등 “언제 요청할 것인가”를 먼저 정해야 한다.
-
-결과를 늦게 표시하는 것과 요청 자체를 늦게 시작하는 것도 다르다. 원본의 delayError 같은 이름을 볼 때 무엇을 지연하는지 소스 호출 위치를 확인해야 한다. 이 실습은 지연 정책을 제공하지 않으며, 비동기 결과 적용 순서만 실행 번호로 통제한다.
-
-취소 가능한 요청이라면 이전 요청을 실제로 취소할 수도 있지만, 취소 여부와 결과를 적용하지 않는 판단은 별개다. 요청이 이미 완료되었거나 취소를 지원하지 않을 수도 있으므로 오래된 결과를 버리는 조건은 여전히 필요하다. 코어의 revision 검사가 이런 의미를 갖는다.
-
-검증을 많이 실행하는 것이 더 정확하다고 단정할 수도 없다. 오래된 결과가 새 상태를 덮는 구조라면 요청 수가 많을수록 잘못된 표시 가능성도 커진다. 정확성은 적절한 입력 스냅샷과 적용 권한, 명확한 오류 계약에서 나온다.
-
-## 경계값을 먼저 넣어 규칙을 점검한다
-
-min과 max를 테스트할 때 경계보다 작은 값과 큰 값만 넣으면 비교 연산자의 실수를 놓칠 수 있다. 경계와 정확히 같은 값이 성공해야 하는지 확인해야 한다. 길이도 최소 길이 바로 아래, 같은 길이, 바로 위의 사례를 생각하면 규칙의 포함 관계가 분명해진다.
-
-빈 값은 별도 경계다. required가 없는 빈 문자열에서 minLength와 pattern을 건너뛰는 계약을 검사하지 않으면 “선택 입력인데 오류가 뜬다”는 회귀가 생길 수 있다. false와 0의 차이도 required에서 중요한 경계다. 단순 truthy 검사로 구현하면 두 값을 함께 거부하게 된다.
-
-정규식과 메시지를 가진 객체 규칙을 각각 테스트하는 이유는 정규화 단계가 잘못되어도 단순 숫자 규칙은 통과할 수 있기 때문이다. pattern 자체가 객체라는 점과 `{ value: pattern, message }`라는 포장 객체가 다르다는 점을 실제 입력으로 확인해야 한다.
-
-사용자 validate 객체에서는 첫 함수가 성공하는 경우와 실패하는 경우를 나누어야 한다. 첫 함수가 항상 실패하는 테스트만 있으면 뒤 함수가 호출되는 정상 경로를 확인하지 못한다. all 모드에서는 뒤 함수의 결과가 types에 누적되는지도 확인한다.
-
-메시지가 빈 문자열인 실패도 테스트 대상으로 생각할 수 있다. 화면 텍스트가 비어 있다고 오류가 없는 것은 아니다. type이나 types의 true 표시가 남아야 실패 의미가 유지된다. 오류 존재 판단을 message의 truthiness 하나로 구현하면 이런 실패를 놓친다.
-
-이런 경계 사례를 모두 큰 React 화면에서 재현할 필요는 없다. 순수 validateField 테스트는 입력과 오류 결과를 짧게 비교하고, DOM 연결 테스트는 실제 ref가 필요한 의미만 다룬다. 테스트 층을 나누면 실패 원인이 규칙 계산인지 이벤트 연결인지 쉽게 구분된다.
-
-단, 순수 함수 테스트만 있다고 통합을 생략할 수는 없다. valueAsNumber로 저장된 숫자가 검증기에 전달되는지, async 오류가 코어 errors에 반영되는지, 성공 후 이전 오류가 제거되는지는 코어와 React 경계의 책임이다. 4장과 7장, 8장의 테스트가 이 책임을 나누어 확인한다.
-
-## 원본과의 차이
-
-- 미니 검증기는 DOM ref, mount, disabled 목록을 받지 않는다. 저장값 중심의 축소된 검증기다.
-- native validation의 `setCustomValidity`와 `reportValidity`를 호출하지 않는다.
-- time/week 비교와 숫자 빈 입력의 DOM 기반 판정은 구현하지 않는다.
-- 일반 배열의 길이도 검사한다. 원본의 필드 배열 맥락 구분과 같지 않다.
-- 반환 오류에는 DOM ref가 없다. 초점 이동은 등록 맵을 통해 따로 처리한다.
-
-## 정리와 연습
-
-검증기는 규칙을 실행하는 순서와 실패를 표현하는 정책을 함께 가진다. 값과 메시지를 정규화하고, 빈 값을 먼저 구분하고, 대표 오류와 전체 오류를 나누면 각 분기의 의미가 드러난다. 동기와 비동기 사용자 검증도 같은 결과 계약으로 연결할 수 있다.
-
-1. false, 빈 문자열, undefined를 반환하는 세 validator를 비교하라. 해답 방향은 truthy 검사 대신 반환 타입과 값을 구분하는 것이다.
-2. firstError에서 두 번째 async validator가 호출되지 않는지 카운터로 검사하라. 해답 방향은 결과만 비교하지 말고 실행 여부를 관찰하는 것이다.
-3. 다른 필드 값을 읽는 비밀번호 확인 검증을 추가하라. 해답 방향은 두 번째 인수와, 다른 필드 변경 시 재검증 요청의 분리다.
-4. 사용자에게 보이는 글자 수를 기준으로 한 길이 검증을 validate로 추가하라. 해답 방향은 기본 length 계약을 바꾸지 않고 별도의 규칙을 만드는 것이다.
+제가 이 파일에서 배운 점은 검증기의 출력이 boolean보다 훨씬 풍부하다는 것입니다. 실패한 규칙, 메시지, 입력 참조, 누적 정책을 나누어야 화면이 필요한 정보를 잃지 않습니다. 다음 장에서는 같은 검증기를 언제 실행할지 읽겠습니다. 검사할 수 있다는 사실과 지금 검사해야 한다는 결정은 같지 않습니다.

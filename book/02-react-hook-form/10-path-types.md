@@ -1,202 +1,335 @@
-# 10장. 중첩 필드 3: 경로를 타입으로 표현하기
+# 10장. 중첩 필드 3: 이름을 문자열보다 좁게 봅니다
 
-이 장의 질문은 “`user.name`은 허용하고 `user.nmae`는 실행 전에 거부할 수 있는가”다. 3장은 문자열을 런타임에 해석했고, 9장은 그 문자열로 상태를 찾았다. 이제 값의 타입으로부터 가능한 경로 문자열의 집합을 만든다. 그 경로가 가리키는 값의 타입도 계산하여 이름과 값의 관계를 표현한다.
+`profile.name`을 `profile.nmae`로 잘못 적어도 자바스크립트 문자열로는 아무 문제가 없습니다. 앞에서 읽은 `set`은 없는 경로를 만들 수 있으므로, 오타가 예외 대신 새로운 데이터가 될 수도 있습니다. 저는 이 점 때문에 경로 타입을 자동완성 기능 정도로만 보지 않게 됐습니다. 실행 전에 주소와 값의 관계를 좁히는 별도의 계약이 필요합니다.
 
-## string만 받는 API의 빈틈
+React Hook Form은 `FieldPath`와 `FieldPathValue`로 그 계약을 표현합니다. 이번 장에서는 실제 `types/path/eager.ts`와 `common.ts`를 읽습니다. 타입을 비슷하게 다시 만드는 대신 설치된 패키지의 타입을 가져와 컴파일러로 결과를 확인하겠습니다. 런타임에서 어떤 문자열을 처리할 수 있는지와 타입이 어떤 문자열을 만들어 주는지는 구분해서 봅니다.
 
-지금 미니 코어의 name 인수는 string이다. 따라서 존재하지 않는 필드 이름도 컴파일된다. `setValue`가 중간 객체를 생성하므로 오타가 예외를 일으키지 않고 새로운 값을 만들 수도 있다. 오류 메시지를 읽는 쪽은 올바른 이름을 사용하고 쓰는 쪽은 오타를 사용하면 화면에 값이 나타나지 않는다.
+## 경로는 가능한 문자열의 집합입니다
 
-모든 이름을 상수로 나열할 수도 있지만 중첩 객체와 배열이 늘면 수동 목록을 유지하기 어렵다. 값의 타입이 이미 이름 구조를 알고 있으므로 그 타입에서 경로를 계산하는 편이 중복을 줄인다. TypeScript의 템플릿 리터럴 타입(template literal type), 매핑 타입(mapped type), 조건부 타입(conditional type)을 조합하면 가능하다.
+`{ profile: { name: string }, age: number }`라는 타입이 있다면 최상위 경로는 profile과 age입니다. profile 안으로 내려가면 profile.name도 가능합니다. 따라서 경로 타입은 하나의 문자열이 아니라 이 이름들의 유니온입니다. 중간 객체 경로도 포함하므로 profile 전체를 읽거나 바꾸는 API도 표현할 수 있습니다.
 
-이 장의 타입은 미니 코어의 런타임 구현을 바꾸지 않는다. 별도 `pathTypes.ts`에서 경로 계산을 만들고 tsc로 검증한다. 모든 코어 메서드의 제네릭 API를 원본 수준으로 확장하면 학습 범위가 크게 늘어나므로, 여기서는 타입 알고리즘과 실제 값 읽기의 관계를 먼저 이해한다.
+이 집합을 만들기 위해 **매핑 타입(mapped type)**으로 키를 순회하고, **템플릿 리터럴 타입(template literal type)**으로 부모 이름과 자식 경로를 연결합니다. 실행 시 문자열을 합치는 코드와 모양은 비슷하지만 컴파일 시 타입 계산입니다. 생성된 유니온이 런타임 배열로 존재하는 것은 아닙니다.
 
-## 첫 단계: 최상위 키를 문자열 집합으로 본다
+이 차이는 성능을 말할 때도 중요합니다. 타입이 복잡해지면 에디터와 컴파일러의 계산 비용은 늘 수 있지만, 그 타입 선언 자체가 브라우저에서 매 입력마다 실행되는 것은 아닙니다. 런타임 경로 유틸리티의 비용과 타입 경로 생성의 비용은 서로 다른 곳에서 발생합니다.
 
-객체의 `keyof T`는 최상위 속성 이름의 유니온이다. 폼이 user와 age를 가지면 최상위 경로 후보는 그 두 이름이다. 하지만 user 안에 name이 있다면 user.name도 필요하다. 따라서 각 키에 대해 “현재 키 자체”와 “현재 키 뒤에 자식 경로를 붙인 문자열”을 함께 만들어야 한다.
+타입이 경로를 열거한다고 모든 경로의 값이 실행 중 존재한다고 보장하지도 않습니다. 선택적 부모가 없을 수 있고 배열에 그 인덱스가 없을 수도 있습니다. 타입은 모델의 가능 범위를 표현하며, 현재 인스턴스의 상태는 런타임 값이 정합니다. 이 둘을 혼동하면 타입이 통과한 이름에 대해 존재 확인을 생략하게 됩니다.
 
-재귀적으로 내려가기 전에 멈출 값을 정한다. 문자열의 내부 메서드나 Date의 메서드까지 필드 경로로 생성하면 유용하지 않다. 숫자와 boolean 같은 원시값, Date와 File처럼 폼에서 하나의 값으로 취급하는 브라우저 객체를 말단(leaf)로 둔다.
-
-미니의 Leaf는 string, number, boolean, bigint, symbol, null, undefined, Date, File, FileList다. 원본 [`src/types/path/eager.ts` L30-L42](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L30-L42)는 Primitive, BrowserNativeObject뿐 아니라 OpaqueType도 경계로 사용한다. 미니는 원본의 모든 불투명 타입 표식을 재현하지 않는다.
-
-말단에서 `${K}`만 반환하고, 객체라면 `${K}`와 `${K}.${자식 경로}`를 합친다. 이 한 규칙이 대부분의 구조를 만든다. `user` 자체를 허용하는 이유는 전체 객체를 한 번에 읽거나 교체하는 API도 있기 때문이다. 가장 깊은 말단 이름만 생성하는 타입과는 다르다.
-
-## 두 번째 단계: 키별 계산을 유니온으로 모은다
-
-각 속성 K에 대한 경로를 계산한 객체형 매핑 타입을 만든 뒤 `[keyof T]`로 값 타입을 꺼내면, 모든 속성에서 나온 문자열을 하나의 유니온으로 모을 수 있다. 매핑 중 `-?`는 원래 속성이 optional이더라도 경로 목록 자체에 불필요한 optional 표시가 섞이지 않도록 한다.
-
-객체 속성 이름에는 symbol도 있을 수 있지만 템플릿 문자열 경로는 문자열 이름을 사용한다. 그래서 K와 string의 교집합을 취한다. 어떤 속성을 폼 이름으로 표현할 수 있을지의 정책을 타입 수준에서도 정하는 것이다.
-
-미니 구현의 객체 분기는 `Paths`의 마지막 줄이다. 한 줄이 짧다고 곧바로 외우기보다는 “키를 순회한다 → 각 키에서 Branch를 계산한다 → 계산 결과의 값들을 합친다”로 읽는다. 이 순서로 읽으면 재귀와 유니온이 한꺼번에 나타나도 역할이 나뉜다.
-
-## 배열과 튜플은 같은 keyof로 처리하지 않는다
-
-배열의 `keyof`에는 숫자 인덱스뿐 아니라 length와 메서드가 있다. 이것을 그대로 객체와 같은 방식으로 순회하면 `items.push` 같은 경로까지 생길 수 있다. 배열은 별도 분기로 들어가 원소 타입을 추론해야 한다.
-
-일반 배열의 길이는 number다. 반면 튜플(tuple)의 length는 2 같은 숫자 리터럴이나 제한된 유니온이다. 따라서 `number extends T['length']`인지 검사하면 일반 배열과 고정 구조 튜플을 구분할 수 있다.
-
-원본 [`src/types/path/common.ts` L1-L34](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/common.ts#L1-L34)의 IsTuple과 ArrayKey를 확인한다. 일반 배열에는 `${number}`가 들어가는 경로를 만들고, 튜플에는 실제 원소 인덱스 키만 사용한다.
-
-미니 `TupleKeys`는 배열 공통 키를 제외해 `'0' | '1'` 같은 위치 키를 얻는다. 그러면 `[string, boolean]`에 대해 0번은 문자열, 1번은 boolean이라는 관계를 보존한다. 일반 배열처럼 모든 숫자 위치를 허용하면 2번 위치의 오타를 잡을 수 없다.
-
-일반 배열의 `${number}`는 런타임의 유효한 범위 검사와 다르다. `items.42.price`가 타입상 맞더라도 실제 배열 길이가 2일 수 있다. 타입은 원소가 존재한다면 그 구조가 무엇인지 설명할 뿐, 현재 데이터의 길이를 증명하지 않는다. 3장의 get이 없는 값을 처리해야 하는 이유는 여전히 남는다.
-
-## 세 번째 단계: 순환 구조에서 멈춘다
-
-트리 노드 타입이 자기 자신을 자식으로 가질 수 있다. 모든 경로를 무한히 생성하려 하면 TypeScript의 재귀 한계에 부딪힌다. 단순히 “객체이면 계속 내려간다”는 알고리즘에는 중단 장치가 필요하다.
-
-원본은 이미 지나온 타입을 TraversedTypes로 모으고, 새로 내려갈 타입이 그중 하나와 같은지 확인한다. 단순히 한 방향의 extends만 검사하면 더 좁거나 더 넓은 구조를 같은 타입으로 오해할 수 있으므로 상호 할당 가능성을 고려하는 equality 검사를 사용한다.
-
-`labs/02-react-hook-form/mini/pathTypes.ts`
+## PathImpl은 현재 이름을 먼저 남깁니다
 
 ```ts
-type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
-type SeenBefore<Seen, Value> = Seen extends Value ? Equal<Seen, Value> extends true ? true : never : never
-type Prev = [never, 0, 1, 2, 3, 4, 5, 6, 7, 8]
-type TupleKeys<T extends readonly unknown[]> = Exclude<keyof T, keyof readonly unknown[]>
-type Branch<K extends string | number, V, Seen, Depth extends number> =
-  V extends Leaf ? `${K}`
-    : true extends SeenBefore<Seen, V> ? `${K}`
-      : `${K}` | `${K}.${Paths<V, Seen | V, Prev[Depth]>}`
+// =======================
+// 예제 10.1: 말단과 재귀 경로를 구분하는 타입 (src/types/path/eager.ts 30~42행)
+// =======================
+type PathImpl<
+  K extends string | number,
+  V,
+  TraversedTypes,
+  D extends number = 9,
+> = V extends Primitive | BrowserNativeObject | OpaqueType
+  ? `${K}`
+  : // Check so that we don't recurse into the same type
+    // by ensuring that the types are mutually assignable
+    // mutually required to avoid false positives of subtypes
+    true extends AnyIsEqual<TraversedTypes, V>
+    ? `${K}`
+    : `${K}` | `${K}.${PathInternal<V, TraversedTypes | V, Prev[D]>}`;
 ```
 
-SeenBefore는 이미 본 타입 유니온을 분배하여 새 Value와 정확히 같은 구성원이 있는지 찾는다. 반복 구조를 만나면 현재 키는 허용하지만 더 깊은 경로 생성은 멈춘다. 따라서 재귀 노드의 child 자체는 경로가 될 수 있지만 무한한 child.child.child를 생성하지 않는다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L30-L42)
 
-이 정책은 런타임에서 깊은 트리를 처리할 수 없다는 뜻이 아니다. 문자열 경로 유틸리티와 정적 경로 유니온은 다른 계층이다. 타입이 무한한 경로를 모두 열거하지 않는 선택을 한 것이다. 동적 트리를 편집하는 API라면 별도의 이름 계약을 설계할 수 있다.
+`K`는 현재 키이고 `V`는 그 위치의 값 타입입니다. 원시값, 브라우저 네이티브 객체, opaque 타입이면 현재 키 문자열만 반환합니다. 그 안으로 더 내려가지 않습니다. 날짜의 메서드나 파일의 내부 속성을 폼 필드 이름으로 자동 열거하지 않으려는 경계입니다.
 
-## 순환이 없어도 깊이 제한이 있다
+그 밖의 객체는 현재 키와 더 깊은 경로를 합친 유니온을 만듭니다. 앞쪽의 현재 키가 빠지면 말단 경로만 남아 부모 객체 전체를 다루는 API를 표현하기 어려워집니다. 원본은 중간 경로와 말단 경로를 모두 열거합니다. 이것은 일반적인 “리프 키만 구하기” 타입과 다른 계약입니다.
 
-이 기준 버전의 원본은 방문 타입 검사와 별개로 깊이 제한도 가진다. `D = 9`에서 시작하고 `Prev[D]`로 줄인다. 0 다음이 never이므로 최대 열 개의 경로 조각을 생성하는 구조다. 원본 common.ts의 Prev 설명과 eager 타입 테스트가 이 제한을 명시한다.
+`BrowserNativeObject`에는 날짜, 파일 목록, 파일이 포함됩니다. 런타임에서는 객체이지만 폼에서 하나의 값으로 다루는 종류입니다. 모든 객체 속성을 무조건 재귀로 걷는 타입은 이런 값의 메서드까지 경로 후보로 만들어 에디터를 복잡하게 할 수 있습니다. 멈출 값 종류를 명시하는 것이 타입 설계의 중요한 부분입니다.
 
-깊이 제한은 순환만 막기 위한 것이 아니다. 서로 다른 타입으로 아주 깊게 내려가는 객체나 큰 유니온에서 경로 조합이 폭발적으로 늘어나는 것을 제한할 수 있다. 타입 알고리즘에도 계산 비용이 있으며, 자동 완성의 편리함과 컴파일 부담 사이에서 경계를 정해야 한다.
+`OpaqueType`도 같은 자리에 있습니다. 기준 버전은 선언 병합으로 등록한 풍부한 외부 값 타입을 말단으로 취급할 수 있는 레지스트리를 갖습니다. 이 책의 실습에서는 전역 선언을 추가해 다른 장의 타입 계산을 바꾸지 않습니다. 다만 재귀 타입이 외부 객체를 무한히 해석하지 않도록 확장 경계를 제공한다는 점을 읽습니다.
 
-미니도 같은 시작 깊이를 사용한다. 열한 번째 조각이 Path에 포함되지 않는지 타입 테스트로 확인한다. “재귀를 막는다”는 설명만으로 끝내지 않고 실제 허용 깊이를 검사하는 이유다.
+## 재귀 타입도 같은 장소를 다시 만날 수 있습니다
 
-`labs/02-react-hook-form/mini/pathTypes.ts`
+`type Node = { child: Node }`처럼 자기 자신을 가리키는 타입을 생각해 봅시다. 단순히 모든 객체 키를 재귀로 이어 붙이면 child.child.child를 끝없이 만들려 합니다. 원본의 `TraversedTypes`는 이미 지나온 타입들을 기억하고, 같은 타입을 다시 만나면 현재 키에서 멈춥니다.
 
 ```ts
-type Paths<T, Seen = T, Depth extends number = 9> =
-  [Depth] extends [never] ? never
-    : T extends readonly (infer Item)[]
-      ? number extends T['length']
-        ? Branch<number, Item, Seen, Depth>
-        : { [K in TupleKeys<T>]-?: Branch<K & string, T[K], Seen, Depth> }[TupleKeys<T>]
-      : { [K in keyof T]-?: Branch<K & string, T[K], Seen, Depth> }[keyof T]
-
-export type Path<T> = T extends unknown ? Paths<T> : never
+// =======================
+// 예제 10.2: 지나온 타입 중 정확한 일치를 찾기 (src/types/path/eager.ts 17~21행)
+// =======================
+type AnyIsEqual<T1, T2> = T1 extends T2
+  ? IsEqual<T1, T2> extends true
+    ? true
+    : never
+  : never;
 ```
 
-`[Depth] extends [never]`는 조건부 타입의 분배를 막고 never 자체를 검사하기 위한 형태다. 마지막 Path의 `T extends unknown`은 반대로 입력 유니온의 각 구성원에 대해 경로 계산을 분배하려는 형태다. 대괄호를 붙이느냐에 따라 같은 extends 문법의 목적이 달라진다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L17-L21)
 
-원본 [`eager.ts` L50-L74](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L50-L74)도 내부 매개변수를 숨긴 공개 Path 타입을 제공하고 유니온을 분배한다. 사용자에게 방문 타입과 깊이 매개변수를 모두 노출하지 않아 API를 단순하게 유지한다.
+`AnyIsEqual`은 단순히 한쪽이 다른 쪽에 할당 가능한지만 보지 않고 `IsEqual`까지 사용합니다. 주석은 하위 타입을 이미 방문한 타입으로 잘못 판단하지 않도록 상호 할당 가능성을 확인한다고 설명합니다. 너무 넓은 비교로 순회를 끊으면 실제로 가능한 하위 경로가 사라질 수 있습니다.
 
-## PathValue는 생성의 반대 방향이다
+여기서 방문 기록은 런타임 객체 참조의 집합이 아닙니다. 타입스크립트의 구조적 타입 관계를 이용한 누적 타입입니다. 값이 같은 객체인지 비교하는 WeakSet과는 다른 세계입니다. 5장의 깊은 비교에서 순환을 막던 방문 쌍과 목적은 닮았지만 구현과 보장 범위는 다릅니다.
 
-Path가 타입에서 문자열들을 생성한다면 PathValue는 타입과 문자열 하나를 받아 그 위치의 값 타입을 찾는다. 경로를 `${infer Key}.${infer Rest}`로 나누고, Key로 T를 인덱싱한 다음 Rest를 재귀적으로 처리한다.
+원본 타입 테스트는 자기 참조 타입에서 경로가 한 단계에서 멈추는지 확인합니다. 동시에 유니온과 선택적 하위 타입이 섞여도 잘못 멈추지 않는 사례를 둡니다. 재귀 종료만 확인하면 안전해 보여도 필요한 경로를 너무 많이 버릴 수 있습니다. 종료와 표현력을 함께 검사해야 합니다.
 
-마지막 조각이면 해당 속성의 타입을 반환한다. 키가 `${number}`이고 대상이 배열이면 원소 타입을 사용한다. 튜플에서는 문자열 인덱스가 실제 키에 포함되므로 정확한 원소 타입을 얻는다.
+타입 경로가 재귀 모델의 모든 깊이를 허용하지 않는다는 점도 사용자가 알아야 합니다. 무한 구조를 유한한 자동완성 목록으로 완벽하게 펼칠 수는 없습니다. 원본은 순환을 발견하면 멈추는 계약을 고릅니다. 임의 깊이의 재귀 편집 UI라면 정적으로 열거한 경로 타입의 범위를 별도로 고려해야 합니다.
 
-optional 속성이 있으면 undefined가 결과에 남아야 한다. `user?: { name: string }`의 `user.name`은 항상 string이라고 말할 수 없다. user 자체가 없을 수 있기 때문이다. 원본 [`eager.ts` L164-L192](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L164-L192)는 이 optional 전파를 별도로 처리한다.
-
-`labs/02-react-hook-form/mini/pathTypes.ts`
+## 깊이 제한은 숫자를 하나씩 줄입니다
 
 ```ts
-type ValueAt<T, P extends string> = T extends unknown
-  ? P extends `${infer Key}.${infer Rest}`
-    ? Key extends keyof T
-      ? ValueAt<T[Key], Rest> | (undefined extends T[Key] ? undefined : never)
-      : Key extends `${number}` ? T extends readonly (infer Item)[] ? ValueAt<Item, Rest> : never : never
-    : P extends keyof T ? T[P]
-      : P extends `${number}` ? T extends readonly (infer Item)[] ? Item : T extends undefined ? undefined : never : never
-  : never
-
-export type PathValue<T, P extends Path<T>> = ValueAt<T, P>
+// =======================
+// 예제 10.3: 경로 깊이를 줄이는 표 (src/types/path/common.ts 3~8행)
+// =======================
+/**
+ * Decrement table for path depth limiting.
+ * Prev[N] = N − 1 for N ≥ 1; Prev[0] = never (signals recursion stop).
+ * Path traversal types default to D = 9, yielding a max of 10 path segments.
+ */
+export type Prev = [never, 0, 1, 2, 3, 4, 5, 6, 7, 8, ...0[]];
 ```
 
-이 타입은 런타임 getter의 모든 결과를 완벽히 모델링하지 않는다. 일반 배열 인덱스가 실제 범위 안에 있는지 모르므로 배열 원소 타입에 항상 undefined를 더하는 식의 존재 보장을 하지는 않는다. 타입상 구조와 실제 데이터 존재를 구분해서 사용해야 한다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/common.ts#L3-L8)
 
-## tsc가 실제로 검사하게 만든다
+기준 버전은 순환 탐지 외에 깊이 제한도 둡니다. `Prev`는 숫자 인덱스로 이전 깊이를 얻는 튜플입니다. 기본 깊이는 9이고, 현재 키를 포함해 최대 열 구간의 경로를 만듭니다. 0의 다음은 never여서 재귀를 멈춥니다. 주석이 이 숫자의 의미를 직접 설명합니다.
 
-타입 설명을 문서에만 적으면 예제가 실제 컴파일러에서 성립하는지 알 수 없다. `pathTypes.test.ts`는 미니 Path와 설치된 원본 Path를 `expectTypeOf`로 비교한다. 객체, 배열, readonly 튜플, optional 속성, 자기 참조, 열 단계 제한을 확인한다.
+순환이 없는 타입도 아주 깊거나 넓을 수 있습니다. 매 단계에서 여러 키를 펼치면 가능한 경로 조합이 늘어나고 컴파일러 부담도 커집니다. 같은 타입을 다시 만나는지 확인하는 것만으로는 이런 구조를 제한할 수 없습니다. 순환과 깊이는 다른 종료 조건이므로 둘을 함께 둡니다.
 
-같은 파일에는 올바른 경로를 받는 함수와 두 개의 예상 오류 호출이 있다. `pair.2`와 `user.missing`에 `@ts-expect-error`를 붙인다. 이것은 오류를 숨기기 위한 주석이 아니라 잘못된 이름이 반드시 거부되어야 한다는 타입 테스트다. 해당 호출이 더 이상 오류가 아니게 되면 tsc가 사용되지 않은 기대 오류 주석을 보고 실패한다.
+이 제한은 런타임 get과 set이 열 단계까지만 작동한다는 뜻이 아닙니다. 문자열을 순회하는 런타임 코드에는 같은 깊이 인자가 없습니다. 타입이 자동으로 생성하는 경로의 범위와 실행 중 순회 가능한 경로의 범위가 달라질 수 있습니다. 보장을 설명할 때 어느 층의 제한인지 명시해야 합니다.
 
-Vitest 실행만으로 이 테스트를 완료했다고 말할 수 없다. 런타임 테스트 러너는 TypeScript를 변환하여 실행하므로 타입의 모든 의미를 검증하는 과정이 아니다. 루트의 `npx tsc --noEmit -p tsconfig.json`을 함께 실행해야 한다.
+실습에서는 열 구간 경로가 포함되고 열한 구간 경로는 포함되지 않는지 컴파일 시간에 확인합니다. 실제 타입에 `Extract`를 적용해 잘못된 경로와의 교집합이 never인지 검사하면 오류 억제 주석 없이도 부정 사례를 표현할 수 있습니다. 원본의 eager 타입 테스트도 이 깊이 경계를 별도로 검증합니다.
 
-원본 [`src/__typetest__/path/eager.test-d.ts` L5-L69](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/__typetest__/path/eager.test-d.ts#L5-L69)도 튜플, 배열, 자기 참조, 깊이 제한을 검사한다. 소스 타입이 복잡할수록 테스트의 기대 타입을 먼저 읽고 구현을 따라가는 방법이 효과적이다.
+## 객체와 배열을 같은 keyof로 처리하지 않습니다
 
-## 작은 타입을 머릿속에서 전개한다
+```ts
+// =======================
+// 예제 10.4: 튜플·일반 배열·객체의 경로 생성 (src/types/path/eager.ts 50~62행)
+// =======================
+type PathInternal<T, TraversedTypes = T, D extends number = 9> = [D] extends [
+  never,
+]
+  ? never
+  : T extends ReadonlyArray<infer V>
+    ? IsTuple<T> extends true
+      ? {
+          [K in TupleKeys<T>]-?: PathImpl<K & string, T[K], TraversedTypes, D>;
+        }[TupleKeys<T>]
+      : PathImpl<ArrayKey, V, TraversedTypes, D>
+    : {
+        [K in keyof T]-?: PathImpl<K & string, T[K], TraversedTypes, D>;
+      }[keyof T];
+```
 
-Profile에 user와 pair가 있다고 하자. user는 name 문자열을 가진 객체이고 pair는 문자열과 boolean의 튜플이다. 가장 바깥 Paths는 두 키를 순회한다. user의 Branch는 user 자체를 남기고 객체 내부로 내려간다. 내부 name은 Leaf이므로 name 뒤로 더 내려가지 않는다. 결과적으로 user와 user.name이 생긴다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L50-L62)
 
-pair의 Branch도 pair 자체를 남긴다. 내부 Paths는 배열 분기에 들어가고 length가 고정되어 있으므로 튜플로 판단한다. TupleKeys는 0과 1을 남긴다. 두 원소는 모두 Leaf이므로 pair.0과 pair.1이 생긴다. pair.length나 pair.map은 나오지 않는다.
+`PathInternal`은 먼저 깊이가 never인지 확인합니다. 그다음 readonly 배열 계열인지 보고, 배열이면 튜플인지 다시 나눕니다. 일반 객체는 `keyof T`를 순회합니다. 배열을 객체와 똑같이 순회하면 length와 메서드 같은 키가 섞일 수 있으므로 별도 경로가 필요합니다.
 
-이제 pair를 boolean 배열로 바꾸면 튜플 분기가 아니라 일반 배열 분기로 간다. 원소 키는 특정 0이나 1이 아니라 number가 되고 템플릿 문자열은 pair 뒤에 숫자 문자열을 붙이는 형태가 된다. 이 차이가 `pair.2`의 허용 여부를 바꾼다.
+객체 분기의 `-?`는 매핑 과정에서 선택적 속성 표시를 제거합니다. 경로 후보가 선택적 속성 때문에 undefined를 포함하는 형태로 흐트러지지 않도록, 이름을 모으는 계산과 값이 없을 가능성을 나눕니다. 선택적 값의 부재는 뒤에서 읽을 `PathValue`가 표현합니다. 이름의 존재 가능성과 해당 값의 존재 보장은 다른 문제입니다.
 
-각 단계에서 현재 키 자체를 남기는 규칙을 빼면 user나 pair 전체를 대상으로 하는 API가 제한된다. 반대로 Leaf에서도 계속 내려가면 문자열의 메서드까지 후보에 섞일 수 있다. 타입 구현의 각 조건은 단순히 컴파일러 오류를 피하기 위한 장식이 아니라 공개 API의 경로 집합을 결정한다.
+`K & string`은 문자열로 이어 붙일 수 있는 키 범위에 맞춥니다. 런타임 객체는 심벌 키도 가질 수 있지만 폼 경로는 문자열 주소입니다. 모든 자바스크립트 키를 동일하게 경로 문자열로 바꿀 수는 없습니다. 공개 API가 사용하는 주소의 표현 범위를 타입에도 반영합니다.
 
-## optional과 유니온의 분배를 구분한다
+결과의 마지막에 `[keyof T]`로 인덱싱하면 매핑 객체의 각 속성에 계산한 경로 타입들이 하나의 유니온으로 모입니다. 키마다 결과를 만든 뒤 값들을 합치는 방식입니다. 이 패턴을 이해하면 뒤의 값별 경로 필터도 같은 구조로 읽을 수 있습니다.
 
-optional 속성은 그 위치의 값에 undefined가 포함된다는 의미를 가진다. 경로 이름 자체는 존재할 수 있으므로 user.name이라는 문자열 후보는 유지할 수 있다. 하지만 PathValue는 user가 없는 경우를 결과에 반영해야 한다. 경로의 허용과 읽기 결과의 가능성은 다른 계산이다.
+## 튜플의 0과 배열의 number는 다른 정보입니다
 
-유니온은 서로 다른 객체 모양 중 하나라는 의미다. 예를 들어 kind에 따라 email이 있거나 phone이 있는 폼이라면 각각의 구성원에서 가능한 경로를 계산해야 한다. 공개 Path의 분배 조건은 각 구성원의 경로를 모으는 데 사용된다.
+```ts
+// =======================
+// 예제 10.5: 길이 타입으로 튜플을 구분 (src/types/path/common.ts 31~33행)
+// =======================
+export type IsTuple<T extends ReadonlyArray<any>> = number extends T['length']
+  ? false
+  : true;
+```
 
-모든 구성원에서 공통으로 존재하는 키만 허용하는 API를 원한다면 다른 계산이 필요하다. 원본 common.ts에는 공통 키나 경로 조각을 다루는 여러 도구가 있지만, eager Path의 공개 계약은 그 도구 전체와 같은 것이 아니다. 파일 이름이 path라고 해서 모든 타입이 같은 목적을 가진다고 생각하지 않는다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/common.ts#L31-L33)
 
-TypeScript가 유니온을 분배하는 위치를 바꾸면 결과뿐 아니라 계산 비용도 달라질 수 있다. 따라서 `[T]`로 감싸거나 벗기는 변경을 단순한 스타일 수정처럼 하지 않는다. 입력 유니온과 never, optional 배열의 타입 테스트를 함께 확인해야 한다.
+일반 배열의 length는 number입니다. 반면 고정 튜플의 length는 구체적인 숫자 리터럴입니다. number가 그 길이 타입에 들어갈 수 있는지 확인하면 둘을 구분할 수 있습니다. 길이를 실제로 재는 함수가 아니라 타입에 담긴 정보의 구체성을 검사합니다.
 
-## 재귀 차단이 지나치게 빠르면 생기는 문제
+튜플에서는 `TupleKeys`로 배열 공통 키를 제외한 자체 인덱스를 얻습니다. 두 원소 튜플이면 0과 1 경로를 만들 수 있고, 없는 2를 자동으로 허용하지 않습니다. 각 위치의 값 타입도 다를 수 있으므로 `T[K]`로 위치별로 계산합니다. 문자열과 숫자가 나란히 있는 튜플에서 이 차이가 중요합니다.
 
-SeenBefore를 단순히 `Value extends Seen`으로 바꾸었다고 상상해 보자. 더 좁은 객체가 이전의 넓은 객체에 할당 가능하다는 이유만으로 같은 타입처럼 판단될 수 있다. 그러면 실제로 더 내려갈 수 있는 필드 경로가 중간에서 사라진다.
+일반 배열에서는 길이를 알 수 없으므로 `ArrayKey`, 즉 number를 사용합니다. 결과는 특정 인덱스 목록이 아니라 숫자 문자열 패턴을 포함하는 경로입니다. 이것은 현재 배열에 42번 원소가 있다는 보장이 아니라 그 위치의 원소 타입이 무엇인지 표현하는 방식입니다.
 
-반대로 구조가 같은 재귀 타입을 이름이 다르다는 이유로 다른 타입처럼 취급하면 끝나지 않을 수 있다. TypeScript의 구조적 타입 시스템에서는 이름보다 구조 관계가 중요하다. 원본이 상호 할당 가능성에 주의하는 이유다.
+타입이 숫자 문자열을 허용한다고 모든 문자열이 브라우저 배열의 유효한 인덱스라는 뜻도 아닙니다. 타입스크립트의 숫자 템플릿 범위와 런타임 배열 인덱스 규칙은 완전히 같은 검증기가 아닙니다. 실제 UI에서는 `fields.map`에서 얻은 인덱스처럼 현재 배열의 위치를 사용하는 것이 자연스럽습니다.
 
-깊이 제한은 이 문제를 완전히 대체하지 않는다. 모든 재귀를 무조건 열 단계까지 생성하면 자기 참조 타입에도 긴 경로가 생겨 원본의 기대 타입과 다를 수 있다. 방문 타입 차단과 깊이 제한은 목적이 다르므로 둘을 함께 검사한다.
+원본 타입 테스트는 일반 배열의 42번 경로도 값 타입을 계산할 수 있는지 확인합니다. 이 테스트는 배열 길이의 런타임 존재성을 검증하는 것이 아닙니다. 무엇을 증명하는 테스트인지 구분하면 타입 테스트의 숫자가 오해를 낳지 않습니다.
 
-타입 테스트에서 자기 참조 Node와 깊지만 순환하지 않는 Deep을 따로 둔 이유도 이것이다. Node는 반복 구조의 중단을 확인하고 Deep은 최대 경로 길이를 확인한다. 둘을 하나의 사례로 합치면 어느 조건이 실제로 작동했는지 알기 어렵다.
+## 유니온은 한 번에 합치지 않고 갈라서 계산합니다
 
-## 런타임 API에 붙일 때의 다음 결정
+```ts
+// =======================
+// 예제 10.6: 유니온의 각 구성원을 따로 펼치는 공개 Path (src/types/path/eager.ts 72~79행)
+// =======================
+// We want to explode the union type and process each individually
+// so assignable types don't leak onto the stack from the base.
+export type Path<T> = T extends any ? PathInternal<T> : never;
 
-Path와 PathValue를 얻으면 typed setValue를 만들고 싶어진다. 그러나 이름과 값 타입을 연결하는 것 외에도 전체 getValues, 이름 배열 조회, optional 기본값, 변환 출력 타입을 어떻게 노출할지 결정해야 한다. 원본의 많은 제네릭은 이런 API 표면을 연결한다.
+/**
+ * See {@link Path}
+ */
+export type FieldPath<TFieldValues extends FieldValues> = Path<TFieldValues>;
+```
 
-실습에서는 타입 계산만 독립적으로 검증하여 메서드 계약 전체를 한꺼번에 복제하지 않았다. 확장한다면 먼저 setValue 하나에 P와 PathValue를 연결하고, 잘못된 값이 거부되는 타입 테스트를 추가하는 편이 좋다. 런타임 set 함수는 그대로 재사용할 수 있다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L72-L79)
 
-외부 JSON은 typed setValue를 통과한다고 자동으로 검증되지 않는다. 호출자가 assertion으로 타입을 속이거나 런타임 데이터가 선언과 다를 수 있다. 경로 타입은 개발 중의 이름·값 관계를 돕고, 실제 입력 검증은 Zod나 내장 규칙의 책임으로 남는다.
+`T extends any`는 모든 타입을 느슨하게 허용하기 위한 단언이 아닙니다. 조건부 타입의 분배를 사용해 유니온의 각 구성원을 따로 처리하려는 표현입니다. 주석도 할당 가능한 타입들이 방문 스택에 섞이지 않도록 유니온을 개별적으로 처리한다고 설명합니다.
 
-## 타입 테스트 실패를 읽는 순서
+예를 들어 두 종류의 폼 모델이 유니온이면 각각의 경로 후보를 계산한 뒤 합칩니다. 처음부터 공통 키만 대상으로 삼으면 한쪽 모델에만 있는 이름을 잃을 수 있습니다. 경로 집합을 만드는 목적에 맞춰 유니온을 분배합니다. 반면 어떤 값에 안전하게 공통 접근할 수 있는지를 묻는 타입은 다른 결론을 선택할 수 있습니다.
 
-Path<Profile>과 원본 Path<Profile>이 같지 않다는 오류를 받으면 곧바로 assertion을 추가하지 않는다. 먼저 객체 키, 배열 인덱스, 튜플 인덱스, optional, 재귀 차단 중 어느 종류의 경로가 추가되거나 사라졌는지 작은 타입으로 줄여 본다. 거대한 Profile 전체를 한 번에 보면 차이를 찾기 어렵다.
+이 차이는 common.ts의 다른 도우미와 비교할 때도 보입니다. 일부 키 도우미는 유니온의 겹치는 키를 구하는 역할을 합니다. 같은 파일 묶음에 있다고 모든 타입이 같은 유니온 정책을 사용하는 것은 아닙니다. 타입 이름과 사용 목적을 함께 읽어야 합니다.
 
-튜플 오류라면 TupleKeys가 배열 메서드를 제외하는지와 number가 허용되지 않는지 확인한다. optional 오류라면 Path 생성에서 이름이 사라졌는지, PathValue에서 undefined가 사라졌는지를 구분한다. 재귀 오류라면 SeenBefore의 동등성 검사와 Depth 감소를 따로 검사한다.
+공개 `FieldPath`는 이 `Path`의 별칭입니다. 사용자에게는 폼 필드라는 문맥을 드러내고, 내부에서는 경로 계산을 재사용합니다. 실행 코드가 추가되는 래퍼가 아니라 타입 의미를 붙이는 이름입니다. 재사용성과 사용자 API의 어휘를 분리한 작은 선택입니다.
 
-expectTypeOf는 이런 관계를 컴파일러에 묻는 도구다. 런타임에서 경로 문자열을 출력해 보는 것과 역할이 다르다. 타입이 지워진 뒤의 JavaScript는 Path 유니온을 순회할 수 없으므로 “실행해서 가능한 경로를 모두 확인한다”는 접근은 이 타입 알고리즘에 맞지 않는다.
+## FieldArrayPath는 모든 배열 경로가 아닙니다
 
-예상 오류 주석은 잘못된 호출 바로 위에 짧은 이유를 적는다. 파일 전체의 타입 검사를 끄면 유효 경로가 잘못 거부되는 오류와 무효 경로가 통과하는 오류를 모두 숨기게 된다. 실습은 거부되어야 하는 두 호출만 표시하고 나머지 코드는 정상 타입 검사에 맡긴다.
+```ts
+// =======================
+// 예제 10.7: 객체 행 배열 경로를 고르는 분기 (src/types/path/eager.ts 88~110행)
+// =======================
+type ArrayPathImpl<
+  K extends string | number,
+  V,
+  TraversedTypes,
+  D extends number = 9,
+> = V extends Primitive | BrowserNativeObject | OpaqueType
+  ? IsAny<V> extends true
+    ? string
+    : never
+  : V extends ReadonlyArray<infer U>
+    ? U extends Primitive | BrowserNativeObject | OpaqueType
+      ? IsAny<V> extends true
+        ? string
+        : never
+      : // Check so that we don't recurse into the same type
+        // by ensuring that the types are mutually assignable
+        // mutually required to avoid false positives of subtypes
+        true extends AnyIsEqual<TraversedTypes, V>
+        ? never
+        : `${K}` | `${K}.${ArrayPathInternal<V, TraversedTypes | V, Prev[D]>}`
+    : true extends AnyIsEqual<TraversedTypes, V>
+      ? never
+      : `${K}.${ArrayPathInternal<V, TraversedTypes | V, Prev[D]>}`;
+```
 
-## 타입의 문자열과 데이터의 문자열을 구분한다
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L88-L110)
 
-PathValue가 string을 반환한다는 것은 해당 필드에 아무 문자열이나 저장해도 도메인에서 유효하다는 뜻이 아니다. 이메일 필드는 타입상 string이어도 형식 검증이 필요하고, 사용자 이름은 길이나 금지어 규칙을 가질 수 있다. 타입은 구조 관계를 표현하고 검증은 허용 값을 제한한다.
+이름만 보면 배열에 도달하는 모든 경로를 만들 것 같지만, 구현은 원시값 배열을 일반적인 필드 배열 대상으로 고르지 않습니다. 원소가 원시값이나 브라우저 네이티브 객체이면 never로 빠지는 조건이 있습니다. `useFieldArray`가 다루는 객체 행의 경로와 단일 배열값 필드의 경로가 구분됩니다.
 
-반대로 스키마가 성공했다고 모든 문자열 필드 이름이 올바르게 작성되었다는 뜻도 아니다. 오타 경로에 값이 저장되면 스키마가 예상 필드 누락으로 실패할 수 있다. 타입 경로와 런타임 검증은 서로 대체하지 않고 다른 종류의 실수를 막는다.
+앞 장에서 본 fruits 문자열 배열과 users 객체 배열의 차이를 타입에서도 만날 수 있습니다. fruits는 일반 `FieldPath`로는 사용할 수 있지만 `FieldArrayPath`의 대상에서 빠질 수 있습니다. users는 행 객체를 추가하고 이동하는 훅의 대상으로 표현됩니다. 같은 배열 자료형을 가진 값도 API의 목적에 따라 경로 집합이 달라집니다.
 
-배열 인덱스는 이 구분을 특히 잘 보여 준다. `items.42.price`는 원소 구조상 유효하지만 현재 데이터에 42번이 없을 수 있다. UI에서 현재 fields를 순회하며 얻은 index를 사용하는 것과 외부 문자열에서 임의의 index를 받는 것은 다른 신뢰 경계다.
+원본 타입 테스트는 이 동작을 명시합니다. 객체 배열 안에 문자열 배열 속성이 있어도 모든 문자열 배열 경로를 자동으로 필드 배열 경로에 포함시키지는 않습니다. 소스 주석의 짧은 예시만 읽기보다 실제 조건식과 타입 테스트의 기대값을 함께 확인해야 합니다. 타입 주석은 방향을 설명하고 컴파일된 조건은 세부 계약을 정합니다.
 
-깊이 제한도 데이터 제한과 같지 않다. Path가 열한 번째 조각을 생성하지 않는다고 JSON 데이터가 그 깊이를 가질 수 없는 것은 아니다. 해당 API의 자동 경로 타입이 어디까지 지원하는지를 정한 것이다. 더 깊은 동적 데이터가 필요하면 제한을 무작정 제거하기 전에 컴파일 비용과 API 사용성을 함께 검토해야 한다.
+any를 만났을 때는 string으로 넓히는 분기도 있습니다. 구체적인 모델 정보가 없으면 정밀한 경로 계산을 유지할 수 없기 때문입니다. any가 편리한 대신 자동완성과 오타 검출의 범위를 줄인다는 사실이 타입 구현에 직접 드러납니다. 폼 모델을 구체적으로 선언할수록 경로 타입이 제공할 수 있는 정보도 늘어납니다.
 
-이렇게 역할을 나누면 타입 코드의 복잡함을 줄 수 있다. 모든 런타임 사실을 타입에서 증명하려 하기보다, 정적 구조에서 얻을 수 있는 관계를 정확하게 표현하고 나머지는 실제 값과 테스트로 확인한다.
+## PathValue는 주소를 반대 방향으로 읽습니다
 
-## 원본과의 차이
+경로를 생성했다면 이제 그 경로의 값 타입을 구해야 합니다. `setValue`가 이름만 제한하고 값은 무엇이든 받는다면 안전성은 절반뿐입니다. 이름이 age면 숫자, profile.name이면 문자열을 요구하도록 이름과 값을 연결해야 합니다.
 
-- Path와 PathValue만 구현한다. ArrayPath, FieldPathByValue 등 파생 API 전체를 복제하지 않는다.
-- 원본의 OpaqueType과 any 관련 모든 특수 처리를 포함하지 않는다.
-- 미니 코어의 모든 메서드를 이 타입으로 제네릭화하지 않았다. 타입 알고리즘은 별도 모듈과 타입 테스트에서 실행한다.
-- 점 경로를 생성한다. 런타임 파서가 허용하는 모든 대괄호 별칭을 열거하지 않는다.
-- 타입은 현재 배열 길이나 외부 데이터의 유효성을 증명하지 않는다.
+```ts
+// =======================
+// 예제 10.8: 점 경로를 따라 값 타입 계산 (src/types/path/eager.ts 171~191행)
+// =======================
+type PathValueImpl<T, P extends string> = T extends any
+  ? P extends `${infer K}.${infer R}`
+    ? K extends keyof T
+      ? undefined extends T[K]
+        ? PathValueImpl<T[K], R> | undefined
+        : PathValueImpl<T[K], R>
+      : K extends `${ArrayKey}`
+        ? T extends ReadonlyArray<infer V>
+          ? PathValueImpl<V, R>
+          : never
+        : never
+    : P extends keyof T
+      ? T[P]
+      : P extends `${ArrayKey}`
+        ? T extends ReadonlyArray<infer V>
+          ? V
+          : T extends undefined
+            ? undefined
+            : never
+        : never
+  : never;
+```
 
-## 정리와 연습
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L171-L191)
 
-경로 타입은 키를 문자열로 바꾸고 자식 경로를 붙이는 재귀 계산이다. 배열과 튜플을 나누고, 말단 타입과 방문 타입, 최대 깊이를 정해야 계산이 끝난다. PathValue는 경로를 반대로 분해하여 값 타입을 찾으며 optional 정보를 보존한다.
+`P`가 점을 포함하면 첫 키 K와 나머지 경로 R로 나눕니다. K가 현재 타입의 키라면 해당 값으로 내려가고, 숫자 경로이며 배열이면 원소 타입으로 내려갑니다. 점이 더 없으면 그 위치의 값 타입을 반환합니다. 런타임 get의 순회와 닮았지만 결과는 실제 값이 아니라 타입입니다.
 
-1. 튜플을 일반 배열로 바꿨을 때 허용되는 이름과 값 타입이 어떻게 달라지는지 타입 테스트를 작성하라. 해답 방향은 고정 인덱스와 `${number}`의 차이다.
-2. 열 단계와 열한 단계 타입을 직접 만들고 제한을 확인하라. 해답 방향은 시작 깊이와 never 종료가 만드는 조각 수다.
-3. 미니 `setValue`의 타입 래퍼를 설계하라. 해답 방향은 P를 Path로 제한하고 value를 PathValue로 연결하되 런타임 구현을 중복하지 않는 것이다.
-4. optional 배열의 원소 경로를 읽을 때 undefined가 어떻게 전파되는지 검사하라. 해답 방향은 배열 존재와 원소 존재를 구분하는 것이다.
+선택적 부모에서는 undefined를 결과에 더하는 조건이 있습니다. `profile?: { name: string }`이면 name 자체가 필수여도 profile이 없을 수 있습니다. 깊은 경로를 읽는 값은 문자열만으로 표현할 수 없습니다. 경로가 유효하다는 사실과 읽은 값이 항상 존재한다는 사실을 나누는 구현입니다.
+
+선택적 배열도 마찬가지입니다. 배열 자체가 없을 수 있다면 원소 경로의 값 타입에 undefined가 포함될 수 있습니다. 원본 테스트는 객체, 튜플, 배열을 여러 층 거쳐 선택적 배열에 도달하는 사례를 따로 둡니다. 한 단계의 optional 처리만 맞아도 깊은 경로에서 가능성을 잃을 수 있기 때문입니다.
+
+반대로 일반 배열의 모든 인덱스 읽기에 길이 부족의 undefined를 자동으로 붙이는 모델은 아닙니다. 이 타입은 배열 원소 타입과 선택적 부모의 정보를 계산합니다. 현재 길이의 존재성은 런타임 문제로 남습니다. 타입의 정밀도를 설명할 때 포함하는 불확실성과 포함하지 않는 불확실성을 함께 말해야 합니다.
+
+## 여러 경로는 같은 순서의 결과 튜플이 됩니다
+
+`FieldPathValues`는 경로 목록의 각 위치를 순회해 `FieldPathValue`를 적용합니다. 이름 목록이 name, age 순서라면 결과 타입도 문자열, 숫자 순서가 됩니다. 모두를 문자열 또는 숫자의 배열로 합치지 않고 위치 관계를 유지합니다. `useWatch`나 여러 이름 읽기에서 이 정보가 유용합니다.
+
+이 계약을 유지하려면 호출자가 경로 목록의 구체성을 잃지 않아야 합니다. 일반 string 배열로 넓어진 값은 각 위치가 어떤 경로인지 알 수 없습니다. readonly 튜플이나 문맥상 추론을 통해 경로 목록을 보존하면 결과도 더 정확해질 수 있습니다. 타입 계산이 정교해도 입력 타입 정보가 사라지면 복원할 수 없습니다.
+
+실습은 실제 패키지 타입에 두 경로를 넣고 결과가 정해진 순서의 튜플인지 검사합니다. 런타임에서도 `getValues`로 같은 순서의 값을 읽어 연결을 확인합니다. 타입만 맞고 구현의 반환 순서가 다르면 사용자 코드는 여전히 틀리므로 양쪽 계약을 함께 보는 것입니다.
+
+## 값 타입으로 경로를 다시 걸러낼 수 있습니다
+
+```ts
+// =======================
+// 예제 10.9: 지정한 값 타입을 가진 경로만 선택 (src/types/path/eager.ts 239~246행)
+// =======================
+export type FieldPathByValue<TFieldValues extends FieldValues, TValue> = {
+  [Key in FieldPath<TFieldValues>]: FieldPathValue<
+    TFieldValues,
+    Key
+  > extends TValue
+    ? Key
+    : never;
+}[FieldPath<TFieldValues>];
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/types/path/eager.ts#L239-L246)
+
+`FieldPathByValue`는 먼저 모든 경로를 만들고, 각 경로의 값 타입이 원하는 타입에 들어가는지 확인합니다. 맞으면 그 경로를 남기고 아니면 never로 바꿉니다. 마지막 인덱싱으로 남은 경로들만 유니온으로 모입니다. 앞서 본 매핑 후 값 수집 패턴이 이번에는 필터 역할을 합니다.
+
+예를 들어 숫자 입력 전용 컴포넌트의 name을 숫자값 경로로 제한할 수 있습니다. 하지만 선택적 숫자는 number 또는 undefined이므로 단순한 number 조건과 결과가 다를 수 있습니다. 원하는 컴포넌트가 빈 값을 허용하는지까지 포함해 TValue를 정해야 합니다. UI의 값 계약이 타입 필터의 기준이 됩니다.
+
+이 도우미가 모든 제네릭 컴포넌트의 추론 문제를 자동으로 해결하는 것은 아닙니다. 아직 구체화되지 않은 T에서는 조건부 타입이 미뤄질 수 있고, 컴포넌트 내부에서 특정 경로의 값을 단정하기 어려울 수 있습니다. 원본 타입을 읽었다고 불필요한 단언으로 그 한계를 감추기보다, 컴포넌트가 실제로 요구하는 모델과 값을 더 명확하게 표현하는 편이 좋습니다.
+
+## 런타임의 대괄호 문법을 타입에 덧붙이지 않습니다
+
+3장의 `stringToPath`는 대괄호와 따옴표를 구분자로 처리했습니다. 그러나 eager 경로 생성은 점으로 연결한 문자열을 만듭니다. 런타임에서 읽을 수 있다는 이유만으로 `users[0].name`이 공개 경로 타입의 자동완성에 반드시 포함되는 것은 아닙니다. 서로 다른 층의 표현 범위를 확인해야 합니다.
+
+타입이 거부하는 경로를 넓은 단언으로 억지로 통과시키면 컴파일러 검사를 잃습니다. 일반적인 폼 코드에서는 타입이 제공하는 점 경로를 사용하는 편이 소스 모델과 맞습니다. 외부 경로 문자열을 받아야 한다면 그 경계에서 어떤 문법을 허용할지 별도로 정해야 합니다.
+
+또한 타입에는 프로토타입 관련 런타임 차단과 같은 검사가 모두 같은 형태로 들어 있지 않습니다. 경로 타입은 모델의 키를 읽고, 런타임 유틸리티는 실제 접근에서 금지 토큰을 확인합니다. 타입을 선언했다고 외부 데이터나 문자열이 자동으로 검증되는 것은 아닙니다. 타입 계약과 실행 경계 검사는 서로 보완합니다.
+
+## tsc를 실행해야 이 장의 실습이 끝납니다
+
+원본 저장소는 `src/__typetest__/path/eager.test-d.ts`와 common 타입 테스트에서 결과 타입의 일치를 검사합니다. `src/__tests__/type.test.tsx`에서는 훅과 등록 API를 실제 컴포넌트 타입 문맥에서 사용합니다. 도우미 타입의 결과와 공개 API의 연결을 서로 다른 층에서 확인합니다.
+
+이 책의 실습도 설치된 `react-hook-form`에서 `FieldPath`, `FieldPathValue`, `FieldArrayPath`를 import합니다. 소스의 타입을 복사한 별도 구현을 검사하지 않습니다. 허용 경로의 집합, 잘못된 경로와의 교집합, 선택적 부모의 undefined, 튜플과 일반 배열의 차이를 실제 배포 타입으로 확인합니다.
+
+Vitest는 파일을 실행할 때 타입 문법을 제거할 수 있습니다. 따라서 테스트 프로세스가 성공했다는 사실만으로 타입 단언이 검증됐다고 말하지 않습니다. 반드시 `npx tsc --noEmit -p tsconfig.json`을 실행합니다. 실행 테스트와 타입 검사의 성공 출력은 별도로 기록해야 합니다.
+
+부정 사례는 타입 오류를 숨기는 주석 대신 집합 관계로 표현할 수 있습니다. 잘못된 오타가 `FieldPath`에 포함되지 않는지, 원시값 배열이 `FieldArrayPath`에 남지 않는지 검사합니다. 이 방식은 파일 전체를 오류 상태로 만들지 않으면서도 제한이 약해지는 회귀를 잡을 수 있습니다.
+
+실습 파일의 Profile 모델에 실제 배포 타입을 적용합니다. 이 단언들은 Vitest 실행과 별도로 tsc가 검사해야 합니다.
+
+```ts
+// =======================
+// 예제 10.10: 실제 경로 타입의 컴파일 검사
+// labs/02-react-hook-form/10-types/reading-path-types.test.ts
+// =======================
+it('실제 경로 타입은 객체와 튜플을 구분하고 오타를 제외합니다', () => {
+  expectTypeOf<Extract<FieldPath<Profile>, 'user.name'>>().toEqualTypeOf<'user.name'>()
+  expectTypeOf<Extract<FieldPath<Profile>, 'user.nmae'>>().toEqualTypeOf<never>()
+  expectTypeOf<Extract<FieldPath<Profile>, 'pair.2'>>().toEqualTypeOf<never>()
+  expectTypeOf<Extract<FieldPath<Profile>, 'birthday.getTime'>>().toEqualTypeOf<never>()
+  expectTypeOf<FieldPathValue<Profile, 'pair.1'>>().toEqualTypeOf<boolean>()
+  expectTypeOf<FieldPathValue<Profile, 'items.42.price'>>().toEqualTypeOf<number>()
+  expectTypeOf<FieldPathValue<Profile, 'user.name'>>().toEqualTypeOf<string | undefined>()
+})
+```
+
+## 정리하면
+
+- FieldPath는 중간 경로와 말단 경로를 포함하는 문자열 유니온입니다.
+- 재귀는 말단 종류, 방문한 타입, 깊이 제한이라는 서로 다른 조건에서 멈춥니다.
+- 튜플은 위치별 인덱스를 알고 일반 배열은 숫자 경로 패턴을 사용합니다.
+- FieldArrayPath는 단일 배열값 필드와 객체 행 배열을 구분합니다.
+- PathValue는 경로에 맞는 값 타입과 선택적 부모의 부재 가능성을 연결합니다.
+
+제가 이 타입들에서 배운 점은 정밀한 API가 이름 하나를 제한하는 데서 끝나지 않는다는 것입니다. 이름과 값, 배열과 튜플, 가능 경로와 실제 존재성을 나누어야 타입이 과장된 약속을 하지 않습니다. 다음 장에서는 다시 실행 코드로 돌아가겠습니다. 화면이 읽은 상태 키가 어떻게 구독의 관심 목록이 되는지 살펴보겠습니다.

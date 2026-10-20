@@ -1,199 +1,360 @@
-# 12장. watch와 useWatch는 어디를 다시 실행하는가
+# 12장. 같은 값을 보는데 다른 곳이 다시 그려집니다
 
-이 장의 질문은 “같은 값을 읽는데 왜 watch는 폼 루트를, useWatch는 작은 자식만 갱신할 수 있는가”다. 앞 장은 상태 키 구독이었다. 이번 장은 값 경로 구독이다. 현재값을 한 번 읽는 getValues, 루트에서 값을 관찰하는 watch, 훅을 호출한 위치에 구독을 두는 useWatch를 구분한다.
+이름을 읽는 코드를 `watch('name')`에서 `useWatch({ name: 'name' })`로 옮겼을 뿐인데, 폼 부모의 렌더 횟수가 달라집니다. 저는 처음에 두 함수가 서로 다른 저장소를 사용하는지 의심했습니다. 실제로 값은 같은 코어에 있습니다. 다른 것은 값을 읽은 뒤 누가 리액트 상태를 갱신하는지입니다.
 
-## 값을 읽는 것과 계속 관찰하는 것
+이번 장에서는 단발 읽기, 루트 watch, 지역 useWatch를 구분합니다. 이름이 하나인지 여러 개인지, 전체 값인지에 따라 결과를 만드는 `generateWatchOutput`도 읽습니다. 특히 기준 버전의 exact는 단순한 문자열 동등성보다 넓은 조건을 갖습니다. 부모 객체 교체가 자식 구독에 어떤 의미인지 소스와 테스트로 확인하겠습니다.
 
-getValues는 호출 시점의 값을 읽는다. 그 반환값을 JSX에 적었다고 자동 구독이 생기는 것은 아니다. 코어 값이 나중에 바뀌어도 React에 렌더를 요청할 경로가 없으면 화면은 이전 값을 보여 준다.
+## 한 번 읽는 것과 계속 보는 것은 다릅니다
 
-watch는 값 읽기와 관찰 등록을 함께 수행한다. useForm을 호출한 컴포넌트가 값을 읽고 그 변화로 다시 실행되는 흐름을 만들 수 있다. 간단한 조건부 UI에서는 편리하지만, 폼 루트에서 많은 값을 관찰하면 작은 입력 변화도 넓은 컴포넌트 트리를 다시 실행하게 할 수 있다.
+`getValues`는 호출 시점의 값을 읽습니다. 이 호출만으로 이름을 watch 집합에 추가하거나 리액트 상태를 만들지는 않습니다. 이벤트에서 제출 전 값을 확인하거나 다른 계산의 입력을 얻는 데 쓸 수 있지만, JSX에 반환값을 적었다고 자동으로 계속 갱신되는 것은 아닙니다.
 
-useWatch는 구독과 React 상태를 훅을 호출한 컴포넌트에 둔다. 부모는 control만 내려주고 작은 자식이 이름 하나를 관찰할 수 있다. 값의 저장 위치는 여전히 같은 코어지만, 렌더 상태의 소유 위치가 달라지는 것이다.
+`watch`는 읽기와 관찰 등록을 함께 할 수 있습니다. 문자열이나 이름 배열을 전달하면 코어의 전역 watch 관심에 이름을 남깁니다. 이후 관련 값이 바뀌면 `useForm` 루트에 필요한 알림이 이어질 수 있습니다. 호출 문법은 평범한 읽기처럼 보여도 지속되는 관심을 기록합니다.
 
-## 루트 watch의 최소 구현
+`useWatch`는 훅 자신이 리액트 상태와 구독을 가집니다. 작은 자식 컴포넌트가 control을 받아 필요한 값만 관찰할 수 있습니다. 값의 저장 위치를 옮기지 않고, 값 변화에 반응하는 화면 상태의 위치를 옮깁니다. 이전 장의 `useFormState`와 같은 분리 원리를 값 구독에 적용합니다.
 
-미니 `useMiniForm`은 watched Set에 읽은 이름을 저장한다. name이 없으면 전체 값을 관찰한다는 표시로 undefined를 넣는다. 코어 알림에 values가 있고 관찰한 이름과 관련되면 루트의 렌더 카운터를 증가시킨다.
+따라서 세 API를 성능 순위처럼 외우는 것은 도움이 되지 않습니다. 한 번만 읽을 것인지, 루트의 조건부 화면을 바꿀 것인지, 작은 표시 영역만 바꿀 것인지에 따라 적절한 구독 소유자가 달라집니다. 같은 데이터도 누가 언제 필요로 하는지 먼저 정해야 합니다.
 
-`labs/02-react-hook-form/mini/useMiniForm.tsx`
-
-```tsx
-  return {
-    ...control, control, formState,
-    watch(name?: string) { watched.current.add(name); return control.getValues(name) },
-  }
-```
-
-이 함수가 값을 반환하는 것만 보면 getValues와 비슷하지만, 먼저 watched에 이름을 넣는다는 차이가 있다. 한 번 등록한 이름은 Set에 남는다. 미니는 렌더 분기에 따라 더 이상 사용하지 않는 watch 이름을 자동으로 제거하지 않는다.
-
-원본 [`src/logic/generateWatchOutput.ts` L12-L28](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/generateWatchOutput.ts#L12-L28)는 문자열 이름이면 그 값을, 이름 배열이면 각 값의 배열을, 이름이 없으면 전체 값을 반환한다. isGlobal이 켜진 경우 이름을 watch 집합에 추가하거나 watchAll을 설정한다. 값 추출과 전역 관찰 등록이 같은 함수의 옵션으로 연결되어 있다.
-
-원본 [`createFormControl.ts` L1652-L1687](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/createFormControl.ts#L1652-L1687)의 watch에는 콜백을 받는 다른 분기도 있다. 이 분기는 subject를 구독하고 unsubscribe를 돌려준다. 이름을 받아 렌더 중 값을 읽는 사용법과 콜백 구독 사용법의 수명을 구분해야 한다. 미니는 이름을 읽는 watch만 구현한다.
-
-## 지역 useWatch의 최소 구현
-
-지역 훅은 현재 control과 name, 값 스냅샷을 React 상태에 둔다. 코어 값 알림을 받으면 이름이 맞는지 검사하고 최신 값을 다시 읽는다. 같은 값이면 불필요한 상태 갱신을 생략한다.
-
-`labs/02-react-hook-form/mini/useMiniForm.tsx`
-
-```tsx
-    const update = () => {
-      const next = control.getValues(name)
-      const previous = latest.current
-      if (previous.control !== control || previous.name !== name || !deepEqual(previous.value, next)) {
-        latest.current = { control, name, value: next }
-        setSnapshot(latest.current)
-      }
-    }
-```
-
-latest ref를 쓰는 이유는 다음 알림이 오기 전에 React 렌더가 아직 수행되지 않았을 수 있기 때문이다. 상태 setter를 호출한 직후에도 비교 기준을 새 스냅샷으로 바꾸어 같은 알림이 다시 와도 중복 dispatch를 줄인다.
-
-효과를 설치할 때는 먼저 subscribe하고 곧바로 update를 한 번 호출한다. 렌더에서 읽은 값과 구독 설치 사이에 발생한 변화가 있을 수 있기 때문이다. 미니는 현재값을 다시 읽어 그 간격을 좁힌다. 이것만으로 모든 동시 렌더링 상황을 해결했다고 주장하지는 않는다.
-
-name이나 control이 바뀌면 이전 스냅샷을 그대로 반환하지 않고 새 이름의 현재값을 읽는다. 이후 effect가 새 구독을 설치한다. 같은 컴포넌트가 배열의 다른 이름을 바라보게 되는 상황에서 이전 이름의 값을 잠시 보여 주지 않기 위한 처리다.
-
-## 부모 경로가 자식 변경을 받아야 한다
-
-`user` 객체를 관찰하는 컴포넌트는 `user.name`이 바뀌면 새 user 객체를 받아야 한다. 이름을 완전 일치로만 비교하면 자식 변경을 놓친다. 반대로 `user.name`을 관찰하는 컴포넌트도 user 객체 전체가 교체되면 값을 다시 읽어야 한다.
-
-원본 [`src/logic/shouldSubscribeByName.ts` L1-L30](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/shouldSubscribeByName.ts#L1-L30)는 이 관계를 처리한다. 이름이나 알림 이름이 없으면 넓게 허용하고, exact 여부에 따라 매칭 규칙을 바꾼다.
-
-미니의 대응 함수는 다음과 같다.
-
-`labs/02-react-hook-form/mini/useMiniForm.tsx`
+## generateWatchOutput은 읽기와 이름 기록을 나눕니다
 
 ```ts
-export function matchesName(name?: string, changed?: string, exact = false) {
-  if (!name || !changed || name === changed) { return true }
-  return exact
-    ? name.startsWith(changed + '.')
-    : name.startsWith(changed) || changed.startsWith(name)
+// =======================
+// 예제 12.1: 이름 한 개·목록·전체 값의 출력 (src/logic/generateWatchOutput.ts 5~29행)
+// =======================
+export default <T>(
+  names: string | string[] | undefined,
+  _names: Names,
+  formValues?: FieldValues,
+  isGlobal?: boolean,
+  defaultValue?: DeepPartial<T> | unknown,
+) => {
+  if (isString(names)) {
+    isGlobal && _names.watch.add(names);
+    return get(formValues, names, defaultValue);
+  }
+
+  if (Array.isArray(names)) {
+    return names.map(
+      (fieldName) => (
+        isGlobal && _names.watch.add(fieldName),
+        get(formValues, fieldName, get(defaultValue, fieldName))
+      ),
+    );
+  }
+
+  isGlobal && (_names.watchAll = true);
+
+  return formValues;
+};
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/generateWatchOutput.ts#L5-L29)
+
+문자열이면 해당 경로의 값 하나를 반환합니다. 이름 배열이면 각 이름의 값을 같은 순서로 모읍니다. 이름이 없으면 전체 값을 반환합니다. 앞 장에서 읽은 `FieldPathValues`의 튜플 타입은 이 이름 목록과 출력 순서의 관계를 타입으로 표현한 것입니다.
+
+전역 호출일 때만 `_names.watch`에 이름을 추가합니다. 이름이 없는 전역 호출은 `watchAll`을 켭니다. 같은 함수가 값을 만드는 역할을 재사용하면서도, 루트 watch와 지역 useWatch의 관심 등록을 구분합니다. useWatch는 자기 구독을 따로 설치하므로 여기서 루트의 watch 집합을 넓힐 필요가 없습니다.
+
+기본값 처리도 이름 형태에 따라 다릅니다. 단일 이름은 전달받은 defaultValue를 바로 fallback으로 사용합니다. 여러 이름에서는 기본값 객체의 각 경로를 읽습니다. 이름 배열에 값 배열을 같은 위치로 대응시키는 계약이 아니라, 이름 경로로 기본값을 찾는 계약입니다. API의 출력이 배열이라고 기본 입력도 반드시 같은 배열일 것이라 추측하면 안 됩니다.
+
+전체 값 요청에서는 이 함수가 별도의 복제를 하지 않습니다. 어떤 값 객체를 전달할지는 호출한 쪽이 정합니다. 코어의 `_getWatch`는 전체 요청에서 최상위 객체를 펼치는 경로가 있고, useWatch는 알림 payload의 값을 사용할 수 있습니다. 출력 생성과 스냅샷 준비의 책임이 나뉘어 있습니다.
+
+## 초기 렌더에는 아직 등록되지 않은 값도 있습니다
+
+코어의 `_getWatch`는 마운트 여부에 따라 기본값과 현재값을 고릅니다. 첫 렌더에서는 입력 ref가 아직 연결되지 않았을 수 있으므로 기본값이 중요합니다. 기본값도 없고 필드가 아직 값을 공급하지 않았다면 관찰 결과가 undefined일 수 있습니다. 화면을 그리는 순간과 입력 등록이 완료되는 순간을 구분해야 합니다.
+
+명시적인 defaultValue는 이 초기 읽기와 fallback에서 역할을 합니다. 그러나 이것을 매 렌더마다 코어의 현재값을 덮어쓰는 제어 prop으로 보면 안 됩니다. 실제 값 변경은 이벤트나 setValue 같은 경로에서 일어나고, 기본값은 값을 찾지 못한 상황의 기준을 제공합니다.
+
+useWatch는 defaultValue를 ref에 보관합니다. compute는 매 렌더 ref의 current를 갱신하지만 defaultValue에는 같은 대입이 없습니다. 이 소스를 보면 기본값을 바꾸는 prop 갱신이 값 동기화 API와 같은 역할을 하리라고 기대할 수 없습니다. 동적으로 값을 바꾸려면 목적에 맞는 코어 메서드를 사용해야 합니다.
+
+실습에서는 처음부터 기본값을 제공해 구독 결과의 출발점을 명확하게 합니다. 기본값 없는 필드의 초기 undefined를 확인하는 사례는 따로 둘 수 있지만, 렌더 격리 테스트와 한꺼번에 섞으면 초기화 차이가 입력 변화의 효과처럼 보일 수 있습니다. 한 테스트가 검증하는 축을 좁히는 편이 좋습니다.
+
+## 루트 watch의 관심은 isWatched가 읽습니다
+
+```ts
+// =======================
+// 예제 12.2: 루트 관찰 이름에 포함되는지 판정 (src/logic/isWatched.ts 3~15행)
+// =======================
+export default (
+  name: InternalFieldName,
+  _names: Names,
+  isBlurEvent?: boolean,
+) => {
+  if (isBlurEvent) return false;
+  if (_names.watchAll || _names.watch.has(name)) return true;
+  for (const watchName of _names.watch) {
+    if (name.startsWith(watchName) && name.charAt(watchName.length) === '.')
+      return true;
+  }
+  return false;
+};
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/isWatched.ts#L3-L15)
+
+blur는 먼저 false를 반환합니다. 값 표시가 바뀌는 사건과 입력을 떠나는 사건을 구분하기 때문입니다. 그다음 전체 watch인지, 정확한 이름을 읽었는지 확인합니다. 마지막으로 관찰한 부모 이름 뒤에 점이 이어지는 자식 경로인지 봅니다.
+
+예를 들어 profile을 watch했다면 profile.name의 변화도 관련이 있습니다. 그러나 profile을 접두 문자열로 포함하는 profileName까지 같은 부모라고 볼 수는 없습니다. 이 함수는 접두 다음 문자가 점인지 확인합니다. 단순한 문자열 접두와 구조적 부모 경로를 구분하는 조건입니다.
+
+이름 하나를 읽는 watch를 호출할 때마다 Set에 같은 이름이 중복해서 쌓이지는 않습니다. 하지만 관찰한 이름을 매 렌더 다시 지우고 정확히 재계산하는 구조도 아닙니다. 루트 watch 집합의 수명은 코어의 초기화와 관심 관리에 연결됩니다. 조건부로 읽는 이름을 바꿀 때 완전한 자동 의존성 해제까지 기대하지 않아야 합니다.
+
+코어는 isWatched 결과를 사용해 루트에 상태 알림을 보낼지 정합니다. 11장에서 본 name만 있는 payload가 통과하는 조건과 이어집니다. 값 구독은 별도의 리액트 저장소를 만들지 않아도 기존 루트 상태 갱신 경로를 깨울 수 있습니다. 이것이 watch 호출이 루트 렌더와 연결되는 이유입니다.
+
+## 콜백 watch는 화면 읽기와 다른 분기입니다
+
+`watch`에 함수를 넘기면 코어는 Subject에 직접 구독을 추가합니다. payload에 values가 있는 경우 콜백을 호출하고, 해제 메서드를 가진 객체를 반환합니다. 이 경로는 문자열 이름을 읽는 전역 watch 경로와 다릅니다. 같은 함수 이름에 여러 호출 형태가 있기 때문에 무엇을 넘겼는지부터 구분해야 합니다.
+
+콜백 구독은 리액트 상태를 자동으로 만드는 API가 아닙니다. 외부 로직이 값 변화를 관찰할 수 있지만, 화면에 반영하려면 별도의 연결이 필요합니다. 반대로 렌더 안에서 값 하나를 얻기 위해 콜백 형태를 쓰는 것은 목적이 다릅니다. 구독 객체의 해제 수명도 호출자가 책임져야 합니다.
+
+이 책의 실습은 명시적인 공개 `subscribe`와 훅 구독을 중심으로 확인합니다. 내부 값 알림이 어떻게 여러 공개 형태와 연결되는지 읽되, 관찰 목적으로 어떤 API를 선택할지와 실제 화면 상태의 소유자를 분명히 합니다. 모든 watch 호출을 “폼을 다시 렌더합니다”라는 한 문장으로 묶지 않습니다.
+
+## 이름 필터의 exact는 조상 변경을 허용합니다
+
+```ts
+// =======================
+// 예제 12.3: 이름 관계를 비교하는 실제 조건 (src/logic/shouldSubscribeByName.ts 1~8행)
+// =======================
+const isNameMatch = (
+  currentName: string,
+  signalName: string,
+  exact?: boolean,
+) =>
+  exact
+    ? currentName === signalName || currentName.startsWith(signalName + '.')
+    : currentName.startsWith(signalName) || signalName.startsWith(currentName);
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/shouldSubscribeByName.ts#L1-L8)
+
+exact가 켜진 경우에도 두 조건이 있습니다. 이름이 완전히 같거나, 구독 이름이 알림 이름 뒤의 점 경로로 시작하면 맞습니다. 예를 들어 profile.name을 정확하게 구독하더라도 profile 전체가 교체되면 알림을 받아야 합니다. 부모를 null로 바꾸면 자식 값도 없어지기 때문입니다.
+
+반대 방향은 다릅니다. profile을 exact로 구독한 경우 profile.name의 개별 변화는 이 조건에 들어가지 않습니다. 구독 이름이 알림 이름의 자식일 때는 부모 교체를 받고, 구독 이름이 부모일 때 자식 변경을 모두 받는 것은 아닙니다. exact는 이 버전에서 문자열 동등성만 의미하지 않고 조상 교체의 영향까지 포함합니다.
+
+원본 테스트는 이 관계를 명시합니다. data.type 구독은 data 변경을 받고, database는 data 변경과 exact로 맞지 않으며, data.other는 data.type과 형제가 되므로 맞지 않습니다. 이름을 비슷하게 만들어 경계를 확인하는 테스트가 중요한 이유입니다. 흔한 정상 이름만 사용하면 접두 문자열 오류를 놓칠 수 있습니다.
+
+exact가 꺼진 경우는 더 넓습니다. 양방향 `startsWith`를 사용하며 점 경계를 요구하지 않습니다. 따라서 test와 test1처럼 단순 접두 관계인 이름도 관련 알림으로 볼 수 있습니다. 앞의 isWatched와 같은 함수라고 생각하면 안 됩니다. 하나는 루트 watch 관심을 확인하고, 다른 하나는 구독 이름 필터를 수행합니다.
+
+이름이 없거나 알림 이름이 없으면 전체 범위로 통과합니다. reset처럼 특정 이름에 한정되지 않은 변화는 지역 구독자도 새 값을 알아야 합니다. 정확한 이름을 구독했다고 전체 폼 초기화까지 무시하는 것은 아닙니다. 구독 범위는 이름 일치뿐 아니라 사건의 전체성도 고려합니다.
+
+## useWatch는 작은 상태를 자기 위치에 둡니다
+
+```ts
+// =======================
+// 예제 12.4: 초기 출력과 compute 결과 보관 (src/useWatch.ts 133~151행)
+// =======================
+  const _defaultValue = React.useRef(defaultValue);
+  const _compute = React.useRef(compute);
+
+  const _prevControl = React.useRef(control);
+  const _prevName = React.useRef(name);
+
+  _compute.current = compute;
+
+  const getInitialOutput = () => {
+    const defaultValue = control._getWatch(
+      name as InternalFieldName,
+      _defaultValue.current as DeepPartialSkipArrayKey<TFieldValues>,
+    );
+
+    return _compute.current ? _compute.current(defaultValue) : defaultValue;
+  };
+
+  const [value, updateValue] = React.useState(getInitialOutput);
+  const _computeFormValues = React.useRef<unknown>(value);
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useWatch.ts#L133-L151)
+
+초기 출력은 코어의 `_getWatch`로 얻습니다. compute가 있으면 그 결과를 사용하고, 없으면 읽은 값을 그대로 상태로 둡니다. `_computeFormValues`는 마지막 계산 결과를 기억합니다. 한쪽은 리액트에 보여 줄 상태이고 다른 한쪽은 다음 결과와 비교할 기준입니다.
+
+compute를 ref에 보관하고 매 렌더 갱신하는 것은 구독 콜백이 최신 함수를 사용하게 하기 위한 구조입니다. compute 함수 참조가 새로 만들어졌다고 구독을 매번 해제하고 다시 붙이는 비용을 피할 수 있습니다. 다만 함수 변경 자체가 모든 경우 즉시 새 출력 계산을 일으킨다는 의미는 아닙니다. 실제 refresh와 반환 경로를 함께 읽어야 합니다.
+
+useWatch도 control을 직접 받거나 context에서 얻을 수 있습니다. context는 코어를 찾는 통로이고, 값 변화 구독은 이 훅이 별도로 설치합니다. context를 사용했다는 이유만으로 모든 폼 값 변화가 context 값 교체를 통해 전달된다고 생각하면 구조를 잘못 읽게 됩니다.
+
+이런 분리는 큰 폼에서 특히 유용합니다. 부모는 입력 등록과 제출을 담당하고, 작은 미리보기 영역은 필요한 이름만 useWatch로 읽을 수 있습니다. 저장소를 여러 개로 나누지 않고도 업데이트의 화면 경계를 정할 수 있습니다.
+
+## compute는 결과가 같으면 렌더를 건너뜁니다
+
+```ts
+// =======================
+// 예제 12.5: 읽은 값에서 계산한 결과를 깊게 비교 (src/useWatch.ts 168~192행)
+// =======================
+  const refreshValue = React.useCallback(
+    (values?: TFieldValues) => {
+      if (!disabled) {
+        const formValues = generateWatchOutput(
+          name as InternalFieldName | InternalFieldName[],
+          control._names,
+          values || control._formValues,
+          false,
+          _defaultValue.current,
+        );
+
+        if (_compute.current) {
+          const computedFormValues = _compute.current(formValues);
+
+          if (!deepEqual(computedFormValues, _computeFormValues.current)) {
+            updateValue(computedFormValues);
+            _computeFormValues.current = computedFormValues;
+          }
+        } else {
+          updateValue(formValues);
+        }
+      }
+    },
+    [control._formValues, control._names, disabled, name],
+  );
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useWatch.ts#L168-L192)
+
+compute가 있으면 읽은 값을 계산 함수에 넣고, 이전 계산 결과와 `deepEqual`로 비교합니다. 다를 때만 리액트 상태를 갱신합니다. 이름을 세 글자 이상 입력했는지만 보여 주는 화면이라면 세 글자에서 네 글자로 바뀌어도 결과는 true로 같을 수 있습니다. 원본 값은 변했지만 화면에 필요한 의미는 같다는 판단입니다.
+
+compute가 없을 때는 같은 깊은 비교 분기를 거치지 않고 `updateValue(formValues)`를 호출합니다. 이후 리액트의 상태 비교가 적용될 수 있지만, compute 경로와 똑같은 구조적 비교를 약속하는 것은 아닙니다. 두 경우를 모두 “항상 깊은 비교합니다”로 설명하면 실제 비용과 동작이 달라집니다.
+
+계산 결과가 객체인 경우에도 deepEqual이 적용됩니다. 매번 새 객체를 만들더라도 내용이 같으면 갱신을 줄일 수 있습니다. 반면 계산 자체의 비용은 알림을 받은 뒤 이미 지불했습니다. 렌더를 생략하는 장치가 비싼 compute 함수 실행까지 전부 없애는 것은 아닙니다. 선택 구독과 결과 비교는 서로 다른 비용을 줄입니다.
+
+compute는 파생값을 만드는 함수이지 코어 값을 수정하는 장소가 아닙니다. 알림 처리 중 다시 값을 바꾸면 중첩 알림과 계산 순서가 복잡해집니다. 원본의 호출 방식은 입력을 받아 출력값을 비교하는 흐름이므로, 부수 효과 없이 계산하는 편이 그 계약과 잘 맞습니다.
+
+실습은 숫자의 양수 여부나 문자열 길이 조건을 compute로 읽고, 원본 값이 바뀌어도 결과가 같으면 해당 컴포넌트의 렌더 증가분이 0인지 확인합니다. 그다음 조건이 바뀌는 입력을 넣어 화면이 갱신되는지 봅니다. 생략과 반영을 함께 확인해야 오래된 상태를 그대로 두는 잘못된 구현을 잡을 수 있습니다.
+
+## 구독은 values라는 상태 키를 요청합니다
+
+```ts
+// =======================
+// 예제 12.6: 값 알림 구독과 해제 (src/useWatch.ts 222~237행)
+// =======================
+    const unsubscribe = control._subscribe({
+      name,
+      formState: {
+        values: true,
+      },
+      exact,
+      callback: (formState) => {
+        _refreshValue.current(formState.values);
+      },
+    });
+
+    return () => {
+      unsubscribe();
+      snapshot(!disabled, () => _getCurrentOutput.current());
+    };
+  }, [control, exact, name, disabled, resyncIfNeeded, snapshot]);
+```
+
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useWatch.ts#L222-L237)
+
+구독 요청의 formState에는 values가 true입니다. 이전 장의 errors나 dirtyFields 관심과 같은 구독 통로를 사용하되, 이번에는 값 payload를 요청합니다. 코어는 값 구독자가 있는지 알아야 필요한 시점에 값을 복제해 알림에 실을 수 있습니다. 구독이 계산과 전달 비용을 결정하는 또 하나의 사례입니다.
+
+콜백은 ref에 저장된 최신 refresh 함수를 호출합니다. 이펙트의 의존성을 줄이면서도 콜백이 오래된 name이나 disabled 상태를 사용하지 않도록 갱신된 함수 참조를 유지합니다. 구독 함수의 정체성과 그 함수가 실행할 최신 동작을 나누어 관리합니다.
+
+정리에서는 구독을 해제하고 스냅샷을 남깁니다. name이나 control이 바뀌면 이전 연결을 계속 듣지 않아야 합니다. 예를 들어 같은 행 컴포넌트가 배열 이동 뒤 다른 인덱스 이름을 받으면, 구독도 새 주소를 따라가야 합니다. 마지막 장에서 위치와 ID를 구분하는 이유가 이 수명과 연결됩니다.
+
+disabled는 refresh 안에서 갱신을 막습니다. 이것이 현재값 자체의 변경을 막는 것은 아닙니다. 코어는 다른 입력과 구독자를 위해 계속 움직일 수 있습니다. 구독자가 잠시 반응하지 않는 상태와 저장소가 비활성화된 상태를 구분해야 합니다.
+
+## 이름을 바꾸면 같은 렌더에서 새 값을 돌려줍니다
+
+훅 상태는 이전 이름의 값을 보관하고 있을 수 있습니다. name prop이 바뀐 직후 이펙트에서만 값을 갱신한다면, 그 렌더에서는 새 이름과 옛 값이 함께 보일 수 있습니다. 제어 입력을 연결하는 `useController`에서는 이런 한 렌더의 불일치도 문제가 됩니다.
+
+```ts
+// =======================
+// 예제 12.7: 이름·control 교체 시 즉시 반환 여부 (src/useWatch.ts 241~262행)
+// =======================
+  // If name or control changed for this render, synchronously reflect the
+  // latest value so callers (like useController) see the correct value
+  // immediately on the same render.
+
+  // Optimize: Check control reference first before expensive deepEqual
+  const controlChanged = _prevControl.current !== control;
+  const prevName = _prevName.current;
+
+  // `null`/`undefined` are valid watched values, so a boolean flag (rather
+  // than a sentinel return value) decides whether to return the freshly
+  // computed output instead of the possibly-stale state value.
+  const shouldReturnImmediate = React.useMemo(() => {
+    if (disabled) {
+      return false;
+    }
+
+    const nameChanged = !controlChanged && !deepEqual(prevName, name);
+    return controlChanged || nameChanged;
+  }, [disabled, controlChanged, name, prevName]);
+
+  return shouldReturnImmediate ? getCurrentOutput() : value;
 }
 ```
 
-기본 모드의 startsWith는 점 경계까지 강제하지 않는다. 그래서 `test`와 `test1`처럼 문자열 접두사만 공유하는 이름도 후보가 될 수 있다. 이를 더 엄격한 경로 매칭으로 바꾸면 좋아 보일 수 있지만 원본의 실제 기본 predicate와는 다른 동작이 된다.
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/useWatch.ts#L241-L262)
 
-후보 알림을 받는 것과 실제 값이 달라 렌더링되는 것은 별도다. 미니 useMiniWatch는 값을 깊게 비교하므로 접두사만 겹친 다른 필드가 바뀌어도 관찰 값이 같으면 상태 갱신을 생략한다. 다만 원본의 일반 useWatch와 모든 비교 정책이 같은 것은 아니다. 원본은 compute 결과에 대한 깊은 비교 분기와 일반 값 갱신 분기를 구분한다.
+원본은 이전 control과 name을 비교하고, 달라졌다면 현재 출력으로 바로 반환합니다. 이펙트에서 상태를 맞추는 일과 현재 렌더의 반환값을 맞추는 일을 함께 수행합니다. 구독을 새로 붙일 때까지 기다리지 않고 값의 주소를 즉시 일치시키는 것입니다.
 
-## exact가 뜻하는 정확함
+주석은 null과 undefined가 유효한 watched 값이라고 강조합니다. 새 값이 없다는 표식을 null로 사용하면 실제 null을 관찰하는 경우와 구분할 수 없습니다. 그래서 즉시 반환할지를 별도 boolean으로 계산합니다. 값 자체를 제어 흐름의 sentinel로 사용할 때 생기는 모호함을 피한 선택입니다.
 
-이 기준 버전에서 exact는 “오직 완전 일치 이벤트만 받는다”가 아니다. 관찰 이름이 `user.name`이고 알림 이름이 `user`이면, 부모 교체가 자식값을 바꾸므로 exact에서도 알림을 받아야 한다. 원본은 `currentName.startsWith(signalName + '.')`로 이 경우를 허용한다.
+control 참조를 먼저 비교해 바뀐 경우에는 이름의 깊은 비교를 불필요하게 반복하지 않으려는 순서도 있습니다. 이 비교는 매 렌더 경로에 있으므로 흔한 경우의 비용을 의식한 구조입니다. 복잡한 타입과 구독 아래에서도 작은 조건 순서가 성능에 영향을 줍니다.
 
-반대 방향은 다르다. exact로 `user`를 관찰할 때 `user.name` 변경은 해당 부모 구독에 직접 매칭되지 않는다. 부모 전체를 교체하는 알림은 받지만 자식의 개별 변경을 모두 받지는 않는 계약이다. 따라서 exact를 켜기 전에 어떤 갱신을 놓치지 않아야 하는지 생각해야 한다.
+실습에서는 이름을 첫 번째 필드에서 두 번째 필드로 바꾸고, 두 번째 값이 null인 경우까지 확인할 수 있습니다. 단순히 truthy 문자열 두 개만 비교하면 sentinel 문제를 놓칩니다. 새 값이 false나 0이어도 유효한 결과라는 경계는 같은 원리입니다.
 
-원본 [`src/__tests__/logic/shouldSubscribeByName.test.ts` L18-L30](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/__tests__/logic/shouldSubscribeByName.test.ts#L18-L30)는 exact 자식 구독이 부모 교체를 받는 사례를 검사한다. `database`와 `data` 같은 단순 접두사 관계는 exact에서 제외한다.
+## Watch 컴포넌트는 새 구독 엔진을 만들지 않습니다
 
-미니 테스트도 이 방향성을 확인한다. exact 부모 user와 exact 자식 user.name을 동시에 관찰한 뒤 자식 값을 바꾸면 자식만 갱신된다. 이어 부모 객체를 교체하면 자식은 새 값을 받아야 한다. 한 방향의 사례만 검사하면 exact를 단순 equality로 잘못 구현해도 통과할 수 있다.
+```ts
+// =======================
+// 예제 12.8: useWatch 결과를 render에 전달하는 래퍼 (src/watch.tsx 42~49행)
+// =======================
+) =>
+  props.render(
+    useWatch({ name: props.names, ...(props as any) }) as WatchRenderValue<
+      TFieldName,
+      TFieldValues,
+      TComputeValue
+    >,
+  );
+```
 
-## isWatched와 shouldSubscribeByName은 같지 않다
+[원본 보기](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/watch.tsx#L42-L49)
 
-원본 [`src/logic/isWatched.ts` L3-L15](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/logic/isWatched.ts#L3-L15)는 루트 watch 집합을 확인하는 함수다. blur에서는 false를 반환하고, watchAll이나 정확한 이름을 확인한 뒤 자식 변경이 관찰한 부모 이름 뒤의 점 경계를 갖는지 검사한다.
+`Watch`는 props의 names를 useWatch의 name으로 연결하고 결과를 render 함수에 전달합니다. 별도 Subject나 저장소가 없습니다. 훅을 직접 호출할 작은 컴포넌트를 매번 작성하지 않고도 같은 지역 구독 경계를 만들 수 있는 표현입니다.
 
-이 함수의 접두사 정책은 shouldSubscribeByName의 기본 모드와 같지 않다. 하나는 watch로 등록한 전역 관찰 여부를 판정하고, 다른 하나는 이름이 지정된 구독에 알림이 해당하는지 판정한다. 비슷한 이름의 함수라고 한 설명으로 합치면 실제 분기가 사라진다.
+이 래퍼의 타입 선언은 길지만 실행 부분은 짧습니다. 이름 하나, 여러 이름, 전체 값, compute 결과에 맞는 render 인자 타입을 제공하는 데 타입 코드가 필요합니다. 10장에서 읽은 경로와 값의 관계가 이런 사용자 표면에서 효용을 갖습니다.
 
-미니 루트 watch도 정확한 이름이나 점 경계를 가진 자식 변경을 처리한다. 지역 useMiniWatch는 matchesName을 사용한다. 같은 파일에 두 방식이 존재하는 이유를 원본의 서로 다른 책임과 연결해 읽는다.
+Watch가 “관찰한 필드가 바뀔 때만 렌더합니다”라는 설명도 폼 구독이 일으키는 갱신의 맥락으로 읽어야 합니다. 부모가 렌더되거나 props가 바뀌는 일반 리액트 경로까지 사라지는 것은 아닙니다. 훅과 래퍼가 어떤 원인의 렌더를 제어하는지 구분하면 과장된 성능 기대를 피할 수 있습니다.
 
-부모 객체 전체 교체와 깊은 자식 watch를 모두 지원하려면 호출부가 어떤 이름으로 어떤 알림을 보내는지도 봐야 한다. 이름 predicate만 읽고 전체 사용자 API의 모든 업데이트를 단정하지 않는다. 이 부의 비교 테스트는 부모 구독의 자식 변경 수신과 exact 자식의 부모 교체 수신을 명시적으로 다룬다.
+원본 Watch 테스트는 기본값, 이름 목록 순서, exact, disabled, compute를 함께 다룹니다. 래퍼가 짧다고 검증할 계약이 없는 것은 아닙니다. 훅 옵션을 올바르게 전달하고 render 인자 모양을 유지해야 하기 때문입니다.
 
-## 렌더가 일어나는 위치를 측정한다
+## 이름과 관심 범위를 실습으로 고정합니다
 
-`react.test.tsx`의 watch 비교 테스트는 부모와 자식의 카운터를 분리한다. 부모는 control을 만들고 memo로 감싼 자식에게 전달한다. 자식에서만 useMiniWatch를 호출하면 값 변경 후 부모 증가분은 0, 자식 증가분은 1이다.
+실습의 첫 사례는 두 형제 구독자입니다. name과 city를 각각 useWatch로 읽고 name만 바꿉니다. name 화면은 새 값을 보여 주되 city 화면과 폼 루트의 렌더 증가분은 없어야 합니다. 같은 저장소를 읽는다는 사실이 같은 렌더 범위를 뜻하지 않는지 확인합니다.
 
-자식을 memo로 감싼 이유는 부모가 다른 이유로 렌더링할 때의 전파와 훅 자체의 구독 갱신을 구분하기 위해서다. useWatch가 자식의 자체 상태 갱신을 예약하면 memo는 그것을 막지 않는다. memo는 부모 props에 의한 불필요한 재실행을 줄이는 도구이지 내부 상태 갱신을 차단하는 장치가 아니다.
+두 번째 사례는 exact 조상 변경입니다. profile.name을 exact로 구독한 뒤 profile 전체를 새 객체나 null로 바꾸면 자식 출력도 갱신되어야 합니다. 반면 비슷한 접두 이름이나 형제 경로 변화는 걸러져야 합니다. 이름 필터의 의미를 “완전 일치”라는 말 대신 실제 관계로 검증합니다.
 
-이어 루트에서 `form.watch('name')`을 읽는 컴포넌트를 렌더링하고 같은 변경을 수행하면 루트 증가분이 1이 된다. 입력이 비제어라는 사실은 유지된다. 달라진 것은 값 관찰자가 어느 컴포넌트에 있는지다.
+세 번째 사례는 compute입니다. 원본 값이 바뀌어도 출력 의미가 같을 때 렌더를 생략하고, 의미가 바뀌면 반영합니다. 이 테스트는 파생값 비교를 확인하지만 모든 비싼 계산을 자동 최적화한다는 주장은 하지 않습니다. 무엇이 실행되고 무엇이 생략되는지 소스의 경계에 맞춰 해석합니다.
 
-부모 경로 테스트에서는 설치된 원본 useWatch와 미니 useMiniWatch에 같은 `user.name` 변경을 적용하고 user 결과를 비교한다. 이름 관계 설명을 소스 predicate만으로 끝내지 않고 공개 훅 사용에서 확인하는 이유다.
+exact의 조상 변경 규칙을 실제 훅으로 확인합니다. 부모가 null이 되면 그 아래 경로도 더 이상 이전 문자열을 돌려주어서는 안 됩니다.
 
-## Watch 컴포넌트는 다른 저장소가 아니다
+```tsx
+// =======================
+// 예제 12.9: exact 구독과 부모 객체 교체
+// labs/02-react-hook-form/12-watch/reading-watch.test.tsx
+// =======================
+it('exact 자식 구독도 부모 객체가 교체되면 새 값을 읽습니다', () => {
+  type Values = { profile: { name: string } | null; profileName: string }
+  const { result } = renderHook(() => {
+    const form = useForm<Values>({ defaultValues: { profile: { name: 'Ada' }, profileName: '' } })
+    const value = useWatch({ control: form.control, name: 'profile.name', exact: true })
+    return { form, value }
+  })
 
-원본 [`src/watch.tsx` L23-L49](https://github.com/react-hook-form/react-hook-form/blob/8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4/src/watch.tsx#L23-L49)의 Watch는 useWatch 결과를 render 콜백에 전달하는 래퍼다. names를 name으로 연결하고 타입에 맞는 값을 반환한다. 별도의 watch 엔진을 만들지 않는다.
+  act(() => result.current.form.setValue('profile', { name: 'Grace' }))
+  expect(result.current.value).toBe('Grace')
+  act(() => result.current.form.setValue('profile', null))
 
-컴포넌트 형태 API를 사용하면 훅 호출 위치를 별도 컴포넌트 경계로 옮기기 편할 수 있다. 하지만 렌더 범위와 이름 필터의 기본 원리는 같은 useWatch에 있다. 공개 API의 모양과 내부 상태 관리 메커니즘을 구분해서 읽는 연습이 된다.
+  expect(result.current.value).toBeUndefined()
+})
+```
 
-미니는 별도의 Watch 컴포넌트를 제공하지 않는다. useMiniWatch를 사용하는 작은 표시 컴포넌트를 테스트에 직접 작성한다. 원리를 이해한 뒤 render prop 래퍼를 추가하는 것은 짧은 확장이지만, 학습 코드에 동일한 로직을 다시 복제하지 않는 것이 중요하다.
+## 정리하면
 
-## 알림 선택과 출력 선택을 따로 추적한다
+- getValues는 한 번 읽고, 루트 watch는 전역 관심을 기록하며, useWatch는 지역 상태를 갖습니다.
+- 출력 생성은 단일 이름, 이름 목록, 전체 값의 모양을 구분합니다.
+- exact 구독도 조상 객체의 교체는 받아야 자식 값이 최신으로 유지됩니다.
+- compute는 계산 결과의 깊은 비교로 불필요한 지역 렌더를 줄입니다.
+- 이름이나 control이 바뀌면 같은 렌더에서 새 출력으로 연결하는 경로가 있습니다.
 
-useWatch의 동작을 디버깅할 때는 두 필터를 구분해야 한다. 첫 필터는 “이 알림이 내 이름과 관련되는가”다. 두 번째 판단은 “관련 알림에서 다시 읽은 출력이 이전과 다른가”다. 이름이 맞는다고 반드시 값이 바뀐 것은 아니며, 값이 바뀌어도 이름 필터가 잘못되어 알림을 받지 못하면 화면은 갱신되지 않는다.
-
-부모 객체 user를 관찰하고 user.name이 바뀌는 경우 첫 필터는 통과해야 한다. 출력은 user 객체이므로 그 내부 문자열의 차이를 반영해야 한다. 미니 getValues는 복사본을 반환하기 때문에 매번 참조는 달라질 수 있지만 깊은 비교로 내용의 차이를 판단한다.
-
-반면 test를 관찰하고 test1이 바뀌는 경우 기본 문자열 접두사 필터는 통과할 수 있다. 그러나 다시 읽은 test 값이 같으면 미니의 출력 비교에서 갱신을 멈춘다. 이런 두 단계 구조를 모르고 알림 후보 수만 세면 실제 렌더 수를 과장할 수 있다.
-
-원본 useWatch의 일반 출력은 미니처럼 모든 결과를 깊게 비교하는 모델이 아니다. compute를 사용하는 경우 계산 결과의 동등성 비교가 별도로 등장한다. 따라서 원본과 비교할 때는 입력 이름뿐 아니라 compute 사용 여부와 출력 타입을 함께 기록해야 한다.
-
-## 같은 문자열도 구독 방향에 따라 의미가 달라진다
-
-`user`와 `user.name`은 부모·자식 관계다. user.name 변경이 user 관찰자에게 영향을 주는 방향과 user 전체 교체가 user.name 관찰자에게 영향을 주는 방향은 모두 필요할 수 있다. 하지만 exact 정책은 이 두 방향을 같게 취급하지 않는다.
-
-이것을 도식 없이 읽기 어렵다면 관찰 이름을 왼쪽, 알림 이름을 오른쪽에 적고 함수의 인수 순서를 고정한다. 왼쪽이 user.name이고 오른쪽이 user이면 exact에서도 true다. 왼쪽이 user이고 오른쪽이 user.name이면 exact에서 false다. startsWith의 주어를 바꾸면 결과가 바뀐다.
-
-이름 배열 구독에서도 각 이름에 같은 판단을 적용한다. 하나라도 관련되면 알림을 받을 수 있다. 미니는 이름 배열을 지원하지 않지만 원본의 shouldSubscribeByName을 읽을 때 이 반복 구조를 확인하면 단일 이름 정책을 그대로 확장한다는 점을 알 수 있다.
-
-name이 없는 알림은 reset 같은 넓은 변화에서 의미가 있다. 이를 문자열이 없으니 무시한다고 처리하면 전체 초기화 후 지역 구독이 오래된 값을 유지할 수 있다. 미니 matchesName도 name이나 changed가 없으면 true를 반환한다. 넓은 알림은 모든 구독을 다시 평가할 수 있게 한다.
-
-## 구독 위치를 바꾸는 실제 리팩터링
-
-폼 루트에서 watch로 이름과 이메일, 상품 합계를 읽고 있다고 하자. 이름을 한 글자 수정할 때 루트의 모든 JSX 계산이 다시 실행된다. 먼저 이름 미리보기 컴포넌트를 만들고 control만 전달한 뒤 그 안에서 useWatch를 호출한다.
-
-이 변경은 값 저장소를 복제하거나 context를 새로 만들 필요가 없다. 구독 상태의 소유 위치만 이동한다. 루트는 더 이상 이름을 읽지 않고 자식이 그 이름의 갱신을 책임진다. 자식의 props가 안정적이라면 부모에서 다른 변화가 생길 때의 재실행도 별도로 최적화할 수 있다.
-
-다만 루트가 여전히 watch()로 전체 값을 읽고 있다면 지역 훅을 추가한 것만으로 루트 구독이 사라지지 않는다. 큰 구독을 남겨 두고 작은 구독을 더한 상태가 된다. 카운터를 부모와 자식에 모두 두면 이런 누락을 발견할 수 있다.
-
-또한 루트가 formState의 넓은 키를 읽어 다시 렌더링하는 경우도 있다. 값 구독을 좁혔는데도 부모가 계속 실행된다면 상태 키 구독을 확인해야 한다. 11장과 12장을 별도로 배운 이유가 여기서 드러난다. 서로 다른 원인의 렌더를 한쪽 API만으로 모두 해결할 수는 없다.
-
-## 동적 name이 바뀌는 렌더를 생각한다
-
-같은 표시 컴포넌트가 처음에는 users.0.name을, 다음 렌더에서는 users.1.name을 관찰한다고 하자. React 상태에 이전 값만 보관하고 effect에서만 새 이름을 읽으면, 그 렌더에서 잠깐 이전 사용자 이름을 반환할 수 있다.
-
-미니는 snapshot에 control과 name도 함께 저장한다. 현재 인수와 다르면 즉시 현재 코어에서 새 이름을 읽어 반환한다. effect는 이후 새 구독을 설치하고 스냅샷을 맞춘다. 값이 undefined일 수 있으므로 undefined를 “새 값이 아직 없다”라는 sentinel로만 사용하지 않는 것도 중요하다.
-
-원본 useWatch도 이름과 control 변경을 감지하고 현재 출력으로 보정하는 경로를 가진다. 이것은 단순한 구독 콜백 구현만으로 설명되지 않는 React 연결 책임이다. 저장소의 값이 맞더라도 훅이 이전 이름의 상태를 반환하면 UI 계약은 깨진다.
-
-필드 배열에서 인덱스 이름이 이동할 때 이 문제가 자주 나타날 수 있다. React key는 같은 행을 보존하지만 그 행이 구독하는 데이터 경로는 바뀐다. key 안정성과 name 갱신을 함께 다뤄야 한다는 마지막 장의 주제가 여기서 연결된다.
-
-## 값 읽기 API를 선택하는 기준
-
-버튼 클릭 순간에 제출 전 요약을 만들려면 getValues가 적합할 수 있다. 화면이 값 변화에 따라 계속 바뀌어야 하면 구독이 필요하다. 아주 작은 폼에서 루트 조건부 렌더를 만드는 정도라면 watch가 단순하고, 큰 화면의 지역 표시라면 useWatch가 경계를 좁히기 쉽다.
-
-어떤 API가 언제나 더 빠르다고 순위를 정하기보다 필요한 갱신 위치를 먼저 정한다. useWatch를 많은 컴포넌트에 나누면 구독 수는 늘 수 있다. 그 대신 각 렌더의 범위가 작아질 수 있다. 비용은 구독 처리와 출력 계산, React 실행 범위를 함께 봐야 한다.
-
-실습의 카운터는 이 판단의 첫 근거를 제공한다. 그 다음에는 실제 컴포넌트가 수행하는 작업을 관찰해야 한다. 값 구독의 목적은 불필요한 화면 일을 줄이면서 필요한 화면 변화를 확실히 전달하는 것이다.
-
-## 초기값과 구독 후 값을 같은 기준으로 읽는다
-
-구독 훅은 첫 렌더에서도 값을 반환해야 한다. 아직 알림이 한 번도 오지 않았다고 무조건 undefined를 반환하면 기본값이 있는 입력의 미리보기가 늦게 나타날 수 있다. 미니 useMiniWatch는 useState 초기화 함수에서 control.getValues(name)을 읽어 시작한다.
-
-이 초기 읽기는 구독 설치와 별개의 단계다. 초기값이 맞아도 이후 알림을 놓치면 오래된 값이 남고, 구독이 맞아도 초기값을 잘못 고르면 첫 화면이 틀린다. 원본 useWatch가 초기 출력, 현재 출력, refresh를 나누어 갖는 구조를 이 책임으로 읽을 수 있다.
-
-미니에서는 기본값이 코어 values에 이미 복제되어 있으므로 같은 getValues 경로를 사용한다. 원본은 mount 상태와 defaultValue, defaultValues, compute를 함께 고려한다. 처음 값 선택의 우선순위를 기억으로 단순화하지 말고 실제 getInitialOutput과 코어의 _getWatch를 따라가야 한다.
-
-reset은 이름이 없는 넓은 값 알림으로 지역 구독자를 깨운다. 어떤 필드만 정확히 관찰하더라도 전체 기준값이 바뀌었다면 현재값을 다시 읽어야 한다. 반대로 blur처럼 값 변화가 없는 사건을 값 구독의 주된 갱신 신호로 쓸 필요는 없다.
-
-## 값 구독 테스트를 확장하는 순서
-
-먼저 단일 문자열 값이 바뀌는 사례를 검사한다. 다음에는 부모 객체를 관찰하면서 자식값을 바꾸는 사례를 추가한다. 그다음 exact 방향성과 이름 변경, reset을 다룬다. 처음부터 복잡한 중첩 배열 하나만 테스트하면 어떤 구독 조건이 잘못되었는지 찾기 어렵다.
-
-렌더 횟수와 최종값도 함께 확인한다. 값은 맞는데 불필요하게 여러 번 렌더링할 수 있고, 렌더가 없어서 빠르지만 값이 오래된 채 남을 수도 있다. 실습은 부모 경로 결과 비교와 부모·자식 카운터 비교를 별도 테스트로 나누어 두 관찰을 모두 제공한다.
-
-구독 해제 뒤 같은 control을 변경하는 사례는 수명 회귀를 확인하는 확장이다. 이미 언마운트된 훅의 콜백이 남아 있으면 불필요한 작업이 계속된다. effect가 반환한 unsubscribe가 실제로 연결되어 있는지 검사할 수 있다.
-
-마지막으로 compute를 추가한다면 원래 필드가 바뀌어도 계산 결과가 같은 경우를 넣는다. 예를 들어 여러 문자열이 같은 boolean 조건을 만족할 수 있다. 그때 렌더를 생략할지의 정책을 명시하고, 이름 매칭 테스트와 출력 동등성 테스트를 분리한다.
-
-## 원본과의 차이
-
-- 미니 watch는 단일 이름 또는 전체 값만 지원하며 이름 배열과 콜백 오버로드는 없다.
-- 미니 useWatch는 모든 출력에 깊은 비교를 적용한다. 원본의 compute와 일반 갱신 분기를 그대로 재현하지 않는다.
-- compute, disabled, 별도 defaultValue, FormProvider 연결은 구현하지 않는다.
-- 구독 설치 시 다시 읽기는 있지만 원본의 Activity 재연결 스냅샷 정책 전체는 없다.
-- Watch 컴포넌트는 원본 소스로 읽고 미니에서는 지역 훅 사용만 구현한다.
-
-## 정리와 연습
-
-watch와 useWatch의 중요한 차이는 저장소가 아니라 React 상태의 위치다. 루트에서 읽으면 루트가, 자식 훅에서 읽으면 그 자식이 갱신될 수 있다. 이름 매칭은 완전 일치보다 복잡하며 부모와 자식 방향, exact, 루트 watch의 점 경계를 구분해야 한다.
-
-1. user와 username을 각각 관찰하고 username 변경이 어느 predicate를 통과하는지 검사하라. 해답 방향은 문자열 접두사와 경로 경계의 차이다.
-2. exact 자식 구독에서 부모를 null로 바꾸는 테스트를 추가하라. 해답 방향은 부모 교체가 자식 존재를 바꾼다는 점이다.
-3. 합계만 필요한 컴포넌트를 위해 compute 옵션을 설계하라. 해답 방향은 원래 값 변화와 계산 결과 변화의 구분이다.
-4. 같은 컴포넌트의 name prop을 바꾸어 이전 필드값이 남지 않는지 검사하라. 해답 방향은 구독 재설치와 해당 렌더의 즉시 출력 보정이다.
+제가 이 코드에서 배운 점은 구독의 범위를 좁히는 방법이 하나가 아니라는 것입니다. 이름을 좁히고, 구독 위치를 옮기고, 계산 결과를 비교하는 세 장치가 서로 다른 비용을 줄입니다. 다음 장에서는 이 값 구독을 입력 컴포넌트의 value에 연결하겠습니다. 비제어 입력으로 시작한 코어가 제어 컴포넌트도 같은 방식으로 다룰 수 있는 이유를 읽겠습니다.

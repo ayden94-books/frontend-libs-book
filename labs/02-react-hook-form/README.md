@@ -1,28 +1,26 @@
-# React Hook Form 학습용 미니 폼
+# 실제 React Hook Form을 읽는 실습
 
-`mini/`는 2부 전체에서 함께 키우는 단일 구현이다. 원본을 감싼 래퍼가 아니다. 구현에서 `react-hook-form`을 import하지 않으며, 테스트에서만 설치된 원본 및 고정 소스와 비교한다.
+모든 테스트는 설치된 `react-hook-form` 7.90.0의 공개 API를 실행합니다. 8장은 `@hookform/resolvers` 6.0.0과 Zod 4.6.7을 함께 사용합니다. 별도의 폼 구현이나 원본 내부 함수 import는 없습니다.
 
-루트에서 실행한다.
+`01-rendering`의 `Controlled` 컴포넌트만 렌더 증가분을 비교하기 위한 짧은 비교용 코드입니다. 나머지는 본문의 주장을 실제 패키지로 확인합니다.
 
-```sh
-npx vitest run labs/02-react-hook-form
-npx tsc --noEmit -p tsconfig.json
-```
+| 장 폴더 | 확인하는 계약 |
+| --- | --- |
+| `01-rendering` | 입력 표시와 루트 렌더의 분리, control 수명 |
+| `02-core` | 코어 독립성, 동기 구독과 해제, 같은 값 알림 |
+| `03-paths` | 중첩 값, null, 평면 키, 오류 가지 삭제 |
+| `04-register` | 숫자, 체크박스, 라디오, 다중 선택, 파일 수집 |
+| `05-defaults` | 복제, dirty 복귀, reset의 기준 변경과 보존 |
+| `06-validation` | 내장 규칙, 빈 값, criteriaMode, 비동기 검증 |
+| `07-timing` | mode, onTouched, 제출 이후 재검증, 오류 포커스 |
+| `08-resolver` | 입력·출력, raw, 중첩 오류, 일반 예외와 비동기 refinement |
+| `09-nested-state` | 등록 단위별 dirty, touched, 배열 부모 오류 |
+| `10-types` | 실제 배포 타입의 경로·값·튜플·깊이 제한 |
+| `11-form-state` | 상태 키와 필드 이름별 렌더 격리 |
+| `12-watch` | 지역 값 구독, exact 조상 교체, compute, Watch |
+| `13-controller` | 값·blur·reset·ref 및 제어 필드 수명 |
+| `14-field-array` | 행 연산의 값·ID·오류·touched 관계 |
 
-장별 읽기 순서는 `book/02-react-hook-form/00-overview.md`에 있다. React 이벤트를 테스트하는 파일은 jsdom 환경을 사용한다. 별도 서버나 네트워크는 필요하지 않다.
+저장소 루트에서 `npx vitest run labs/02-react-hook-form`과 `npx tsc --noEmit -p tsconfig.json`을 각각 실행합니다. Vitest 성공만으로 타입 테스트가 검증되지는 않습니다.
 
-## 지원 범위
-
-- 현재값과 기본값 분리, 경로 쓰기, dirty/touched/errors 트리
-- 텍스트·숫자·날짜 변환, 체크박스·라디오·다중 선택·파일 값 읽기
-- 내장 규칙, 비동기 사용자 검증, Zod 어댑터
-- 검증 시점, 제출, 첫 오류 포커스, reset/resetField
-- 상태 키 구독, 값 경로 구독, 제어 컴포넌트 연결
-- 객체 행 배열 추가·삽입·삭제·이동·교환·교체
-- 경로 및 경로 값 타입과 컴파일 검증
-
-## 의도적인 축소
-
-공개 API는 원본과 완전히 같지 않다. `trigger`는 `{ valid, values, stale }`를 반환한다. 옵션은 최초 `useMiniForm` 호출 때 고정한다. `formState`는 현재 코어를 읽는 getter이며 원본의 렌더별 스냅샷과 다르다. dirty 계산은 매번 전체 값을 비교한다. 검증 동시성은 폼 전체 실행 번호와 값 revision으로 제한하므로 병렬 필드별 검증을 모두 유지하지 않는다. Zod 어댑터는 첫 오류만 저장하며 union 확장과 배열 루트 오류의 정교한 병합을 하지 않는다.
-
-배열 연산은 유효한 인덱스와 객체 행을 받는다. 부모 배열을 재배열하면 하위 배열 ID를 다시 만든다. 원본의 모든 등록 메타데이터 재배치나 자동 추가 행 포커스를 재현하지 않는다. 각 차이는 관련 장에서 설명하고 테스트에서 지원하는 계약만 단언한다.
+렌더 횟수는 마운트 이후 증가분을 검사합니다. 비동기는 반환 프로미스나 직접 완료하는 신호로 기다리며 고정 sleep과 polling은 사용하지 않습니다. jsdom에서 실제 DOM 값과 포커스를 확인하지만, 실제 브라우저의 IME·파일 선택 창·스크린 리더·Activity의 모든 재연결 조합까지 검증하는 것은 아닙니다.
