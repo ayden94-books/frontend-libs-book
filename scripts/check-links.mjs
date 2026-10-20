@@ -64,9 +64,10 @@ for (const file of files) {
             )
             let close = next + 1
             while (close < lines.length && !lines[close].startsWith('\`\`\`')) close++
-            // 캡션에 labs/ 경로가 있는 블록은 실습 코드다. 바로 앞 문장의 원본 링크와 대조하지 않는다.
-            const isLab = lines.slice(next + 1, Math.min(close, next + 6)).some((text) => /^\s*\/\/\s*labs\//.test(text))
-            const missing = isLab ? [] : lines
+            // 캡션('// ====')이 달린 블록은 스스로 출처를 밝힌다. 원본 발췌는 check-book이 캡션의 줄 범위로, 실습 코드는 캡션의 labs/ 경로로 대조하므로 여기서는 건너뛴다.
+            // 캡션 없는 블록만 그 앞 문장의 원본 링크가 가리키는 범위의 발췌로 본다.
+            const isCaptioned = /^\s*\/\/ =+$/.test(lines[next + 1] ?? '')
+            const missing = isCaptioned ? [] : lines
               .slice(next + 1, close)
               .map((text) => text.trim())
               .filter((text) => text && !/^(\/\/|\/\*|\*|#)/.test(text) && !/^(\.\.\.|…)/.test(text) && !text.includes('// ...'))
