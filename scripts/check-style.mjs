@@ -77,7 +77,7 @@ for (const file of markdownFiles(bookDir).sort()) {
   }
 
   if (!isOverview) {
-    if (!rel.includes('00-introduction') && !/\/\/ 예제 \d+\.\d+: .*\((src|packages|crates)\/\S+ \d+~\d+행\)/.test(text)) {
+    if (!rel.includes('00-introduction') && !/\/\/ 예제 \d+\.\d+: .*\((?:\S+ )?(src|packages|crates|tests)\/\S+ \d+~\d+행\)/.test(text)) {
       errors.push(`${rel} 캡션이 달린 원본 코드 발췌가 없다`)
     }
     const headings = lines.filter((line) => /^##\s/.test(line))

@@ -59,11 +59,18 @@ for (const [part, names] of Object.entries(plan)) {
         if (close > 0) {
           const caption = body.slice(1, close).map((text) => text.trim().replace(/^\/\/\s*/, ''))
           const lab = caption.find((text) => /^labs\//.test(text))
-          const src = caption.map((text) => text.match(/\((src\/\S+|packages\/\S+|crates\/\S+) (\d+)~(\d+)행\)/)).find(Boolean)
+          const src = caption.map((text) => text.match(/\((?:(zustand|react-hook-form|tanstack-query|tailwindcss) )?((?:src|packages|crates|tests)\/\S+) (\d+)~(\d+)행\)/)).find(Boolean)
           if (lab) target = lab
           else if (src) {
-            target = join('sources', sourceDirs[part] ?? '', src[1])
-            range = [Number(src[2]), Number(src[3])]
+            // 여러 라이브러리를 인용하는 0부와 맺으며는 캡션에 라이브러리 이름을 적는다: (zustand src/vanilla.ts 9~14행)
+            const dir = src[1] ?? sourceDirs[part]
+            if (!dir) {
+              errors.push('book/' + part + '/' + name + '.md:' + (i + 1) + ' 캡션에 라이브러리 이름이 없다. 예: (zustand ' + src[2] + ' ' + src[3] + '~' + src[4] + '행)')
+              i = end
+              continue
+            }
+            target = join('sources', dir, src[2])
+            range = [Number(src[3]), Number(src[4])]
           }
           body = body.slice(close + 1)
         }
