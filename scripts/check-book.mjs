@@ -18,6 +18,13 @@ const versionBox = {
   '03-tanstack-query': 'TanStack Query 5.104.4',
   '04-tailwindcss': 'Tailwind CSS 4.3.3',
 }
+// 예제 캡션의 원본 경로(src/...)를 어느 sources/ 아래에서 찾을지 부별로 정한다.
+const sourceDirs = {
+  '01-zustand': 'zustand',
+  '02-react-hook-form': 'react-hook-form',
+  '03-tanstack-query': 'tanstack-query',
+  '04-tailwindcss': 'tailwindcss',
+}
 const errors = []
 let chapters = 0
 let checkedBlocks = 0
@@ -43,16 +50,39 @@ for (const [part, names] of Object.entries(plan)) {
       const label = j >= 0 ? lines[j].trim().replace(/^[`*]+|[`*:]+$/g, '') : ''
       let end = i + 1
       while (end < lines.length && !lines[end].startsWith('```')) end++
-      if (!/^labs\/\S+\.(ts|tsx)$/.test(label)) { i = end; continue }
-      const file = join(root, label)
-      if (!existsSync(file)) { i = end; continue }
+      // 예제 캡션은 블록 맨 위 '// ====' 두 줄 사이에 둔다. 캡션 안의 labs/ 경로나 (src/... N~M행)이 대조 대상이다.
+      let body = lines.slice(i + 1, end)
+      let target = label
+      let range = null
+      if (body.length && /^\/\/ =+$/.test(body[0].trim())) {
+        const close = body.findIndex((text, index) => index > 0 && /^\/\/ =+$/.test(text.trim()))
+        if (close > 0) {
+          const caption = body.slice(1, close).map((text) => text.trim().replace(/^\/\/\s*/, ''))
+          const lab = caption.find((text) => /^labs\//.test(text))
+          const src = caption.map((text) => text.match(/\((src\/\S+|packages\/\S+|crates\/\S+) (\d+)~(\d+)행\)/)).find(Boolean)
+          if (lab) target = lab
+          else if (src) {
+            target = join('sources', sourceDirs[part] ?? '', src[1])
+            range = [Number(src[2]), Number(src[3])]
+          }
+          body = body.slice(close + 1)
+        }
+      }
+      if (!/^(labs|sources)\/\S+\.(ts|tsx|rs)$/.test(target)) { i = end; continue }
+      const file = join(root, target)
+      if (!existsSync(file)) {
+        errors.push('book/' + part + '/' + name + '.md:' + (i + 1) + ' 캡션이 가리키는 파일이 없다: ' + target)
+        i = end
+        continue
+      }
       // 발췌는 들여쓰기를 줄여 싣는 경우가 많으므로 줄마다 앞뒤 공백을 지우고 비교한다.
       const normalize = (value) => value.split('\n').map((line) => line.trim()).join('\n').trim()
-      const block = normalize(lines.slice(i + 1, end).join('\n'))
-      const source = normalize(readFileSync(file, 'utf8'))
+      const block = normalize(body.join('\n'))
+      const fileLines = readFileSync(file, 'utf8').split('\n')
+      const source = normalize((range ? fileLines.slice(range[0] - 1, range[1]) : fileLines).join('\n'))
       checkedBlocks++
-      if (block !== source && !source.includes(block)) {
-        errors.push('book/' + part + '/' + name + '.md:' + (i + 1) + ' 코드 블록이 ' + label + '와 다르다')
+      if (range ? block !== source : block !== source && !source.includes(block)) {
+        errors.push('book/' + part + '/' + name + '.md:' + (i + 1) + ' 코드 블록이 ' + target + (range ? ' ' + range[0] + '~' + range[1] + '행' : '') + '와 다르다')
       }
       i = end
     }
