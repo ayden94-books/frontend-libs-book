@@ -3,77 +3,84 @@
 
 # 3부. 서버의 데이터를 내 화면에 빌려 놓는 방법
 
-서버에서 받은 배열을 `useState`에 넣는 일은 어렵지 않다. 어려운 일은 그 배열에 관한 질문에 계속 답하는 것이다. 언제 받은 배열인가. 다른 화면도 같은 배열을 보고 있는가. 요청을 이미 보냈는데 같은 요청을 다시 보내도 되는가. 사용자가 화면을 떠났을 때 요청을 취소해야 하는가. 다시 돌아왔을 때 남겨 둔 배열을 보여 줘도 되는가. 수정 요청이 실패하면 무엇을 되돌려야 하는가.
+저는 처음 `useQuery`를 읽을 때 요청을 보내는 훅부터 찾았습니다. 그런데 그 훅을 따라가자 리액트가 없는 패키지에 도착했습니다. 그곳에는 HTTP 클라이언트보다 캐시와 관찰자, 재시도와 수명 관리 코드가 더 많이 있었습니다. 데이터를 받아 오는 함수는 우리가 넘기고, 라이브러리는 그 함수를 언제 실행하고 그 결과를 누구에게 어떻게 보여 줄지를 정하고 있었습니다.
 
-이 부는 그 질문을 함수 하나씩 분리하면서 작은 쿼리 라이브러리를 만든다. 출발점은 React 컴포넌트의 effect다. 도착점은 캐시(cache), 관찰자(observer), 재시도(retry), 가비지 수집(garbage collection), 변이(mutation), 하이드레이션(hydration)이 함께 작동하는 미니 구현이다. 여기서 변이는 서버에 변경을 요청하는 명령을 뜻하며, 자바스크립트 객체를 제자리에서 수정한다는 뜻과 구분한다.
+서버에서 받은 배열을 화면에 한 번 표시하는 일과 그 배열을 계속 믿을 수 있게 관리하는 일은 다릅니다. 상세 화면에서 수정한 값이 목록에도 반영되어야 하고, 이미 요청 중인 목록을 다른 컴포넌트가 요구할 수도 있습니다. 화면을 떠났다가 돌아오면 이전 데이터를 바로 보여 주고 싶지만, 그 사이 서버가 바뀌었을 가능성도 있습니다. 이 부에서는 이런 질문을 TanStack Query의 실제 코드가 어디에 나누어 두었는지 읽습니다.
 
-## 하나의 구현을 따라가는 읽기 순서
+## 먼저 네 객체의 자리를 잡습니다
 
-실습 코어는 `labs/03-tanstack-query/mini/`에 모인다. 각 장의 디렉터리는 그 장에서 새로 확인하는 동작의 테스트를 담는다. 장마다 별도의 Query를 만드는 방식이 아니다. 3장에서 만든 Query가 4장의 Retryer를 호출하고, 5장의 Observer가 같은 Query를 관찰한다. 9장의 낙관적 갱신도 3장에서 만든 캐시에 값을 쓰며, 12장의 복원도 같은 캐시를 채운다.
+**서버 상태(server state)**는 서버가 소유한 값의 사본입니다. 클라이언트는 그 값을 어느 시점에 관찰했는지 알 수 있지만, 서버의 현재 값과 언제나 같다고 보장할 수는 없습니다. 그래서 응답 데이터만 저장해서는 부족합니다. 갱신 시각과 실패, 진행 중인 작업, 다시 확인해야 한다는 표시가 함께 필요합니다.
 
-| 장 | 질문 | 이어서 읽을 실습 |
-| --- | --- | --- |
-| 1 | effect만으로 공유 데이터를 관리할 수 있는가 | `01-server-state/` |
-| 2 | 구독의 수명을 누가 책임지는가 | `mini/subscribable.ts` |
-| 3 | 같은 요청을 어떻게 같은 것으로 식별하는가 | `mini/utils.ts`, `queryCache.ts`, `query.ts` |
-| 4 | 진행 중인 일을 공유하면서 실패와 취소를 다루는가 | `mini/retryer.ts` |
-| 5 | 같은 데이터를 보는 화면마다 정책이 달라도 되는가 | `mini/queryObserver.ts` |
-| 6 | 코어의 상태를 React 렌더에 어떻게 연결하는가 | `mini/useBaseQuery.ts` |
-| 7 | 브라우저의 시간·가시성·연결 상태를 어떻게 전달하는가 | `mini/*Manager.ts` |
-| 8 | 아무도 보지 않는 데이터를 언제 지우는가 | `mini/removable.ts` |
-| 9 | 변경 명령과 캐시 갱신의 순서를 어떻게 정하는가 | `mini/mutation*.ts` |
-| 10 | 여러 페이지를 하나의 쿼리로 다룰 수 있는가 | `mini/infiniteQuery*.ts` |
-| 11 | 로딩과 오류를 반환하지 않고 던지면 무엇이 달라지는가 | `mini/suspense.ts`, `useSuspenseQuery.ts` |
-| 12 | 다른 실행 환경으로 캐시를 어떻게 전달하는가 | `mini/hydration.ts`, `HydrationBoundary.tsx` |
+이 사실을 담는 객체가 `Query`입니다. `QueryCache`는 키의 해시로 그 객체를 찾고, `QueryClient`는 기본 옵션과 조회·변경 API를 제공합니다. **관찰자(observer)**인 `QueryObserver`는 공유 Query를 화면의 옵션으로 해석합니다. 같은 목록에서 한 화면은 배열을, 다른 화면은 길이를 선택할 수 있습니다. 요청과 원본 데이터는 공유하지만 화면에 돌려주는 결과까지 하나일 필요는 없습니다.
 
-저장소에는 최종 통합 형태의 실습을 제공한다. 본문은 각 파일의 책임을 도입 순서로 설명한다. 아직 설명하지 않은 import를 만나면 그 모듈의 자세한 구현까지 외울 필요는 없다. 예를 들어 처음 읽는 `query.ts`의 `notifyManager.batch`는 상태를 바꾼 뒤 구독자에게 알리는 경계다. 그 경계가 어떻게 예약과 중첩을 처리하는지는 7장에서 다룬다. 반대로 본문에 나온 코드를 복사해 다시 실행할 때는 그 블록 위의 실습 경로를 기준으로 파일 전체를 확인한다.
+```ts
+// =======================
+// 예제 0.1: Client가 소유하는 캐시와 기본 옵션 (packages/query-core/src/queryClient.ts 78~95행)
+// =======================
+export class QueryClient {
+  #queryCache: QueryCache
+  #mutationCache: MutationCache
+  #defaultOptions: DefaultOptions
+  #queryDefaults: Map<string, QueryDefaults>
+  #mutationDefaults: Map<string, MutationDefaults>
+  #mountCount: number
+  #unsubscribeFocus?: () => void
+  #unsubscribeOnline?: () => void
 
-## 소스 지도
-
-이 책은 TanStack Query 5.104.4를 기준으로 한다. 코어와 React 어댑터를 섞지 않고 읽는다. 코어의 `QueryClient`는 캐시와 기본 옵션을 보유하고, `QueryCache`는 해시별 Query를 관리한다. `QueryObserver`는 특정 옵션으로 Query를 관찰해 화면이 사용할 결과를 만든다. React의 `useBaseQuery`는 그 관찰자를 `useSyncExternalStore`에 연결한다.
-
-원본 읽기의 입구는 다음 네 곳이다.
-
-- [`packages/query-core/src/queryClient.ts`의 Client 구성](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/queryClient.ts#L78-L137)
-- [`packages/query-core/src/queryCache.ts`의 build](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/queryCache.ts#L140-L204)
-- [`packages/query-core/src/queryObserver.ts`의 구독 시작](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/queryObserver.ts#L113-L135)
-- [`packages/react-query/src/useBaseQuery.ts`의 React 연결](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/react-query/src/useBaseQuery.ts#L85-L148)
-
-이 구조에서 React Context는 쿼리의 매 상태 변경을 전달하는 통로가 아니다. Context는 Client를 찾게 해 준다. 데이터 변경의 통로는 Query에서 Observer를 거쳐 외부 스토어 구독으로 이어진다. 이 차이를 이해하면 Provider에 넣은 값은 같은데 왜 화면은 다시 렌더되는지 설명할 수 있다.
-
-## 이 부에서 지킬 세 가지 구분
-
-첫째, 데이터의 상태와 요청의 상태를 구분한다. 캐시 데이터가 있다는 사실과 네트워크 요청이 진행 중이라는 사실은 동시에 참일 수 있다. 따라서 `success`와 `fetching`은 모순이 아니다. 요청이 실패해도 이전 데이터가 남을 수 있다. 이를 boolean 하나로 압축하면 화면이 불필요하게 비거나 백그라운드 오류를 숨기게 된다.
-
-둘째, 신선도와 보관 수명을 구분한다. `staleTime`은 관찰자가 기존 데이터를 자동 재요청의 대상으로 판단하는 시간 정책이다. `gcTime`은 쓰이지 않는 캐시 항목을 얼마나 보관할지 정한다. 오래되었다고 즉시 지우지 않으며, 보관 중이라고 신선하다고 판정하지 않는다. 이 두 시간이 독립적이어야 뒤로 가기에서 즉시 이전 데이터를 보여 주면서 필요하면 갱신할 수 있다.
-
-셋째, 공유되는 사실과 관찰자별 해석을 구분한다. 응답 데이터와 요청의 진행 상태는 Query에 있다. `select` 결과와 읽은 속성 목록, 구독자의 신선도 정책은 Observer에 있다. 같은 쿼리에 한 화면은 상세 객체가 필요하고 다른 화면은 항목 개수만 필요하더라도 캐시를 두 벌 만들 필요가 없다.
-
-## 테스트를 읽는 방법
-
-실습에서는 응답 시간을 임의로 늦추는 실제 네트워크를 사용하지 않는다. `deferred`가 만드는 프로미스는 테스트가 직접 완료하거나 거부한다. 이전 요청을 나중에 완료하는 경쟁 조건(race condition)을 우연에 맡기지 않고 재현할 수 있다. 시간 자체가 규칙인 `staleTime`, `gcTime`, 재시도 지연은 `vi.useFakeTimers()`로 확인한다.
-
-루트에서 다음 명령을 실행한다.
-
-```sh
-npx vitest run labs/03-tanstack-query
-npx tsc --noEmit -p tsconfig.json
+  constructor(config: QueryClientConfig = {}) {
+    this.#queryCache = config.queryCache || new QueryCache()
+    this.#mutationCache = config.mutationCache || new MutationCache()
+    this.#defaultOptions = config.defaultOptions || {}
+    this.#queryDefaults = new Map()
+    this.#mutationDefaults = new Map()
+    this.#mountCount = 0
+  }
 ```
 
-키 해시, 부분 일치, 진행 중 요청 중복 제거, 시간 기반 stale 판정은 설치된 `@tanstack/query-core`에도 같은 입력을 준다. 비교 테스트의 의미는 미니 구현이 원본의 모든 기능을 제공한다는 것이 아니다. 그 테스트가 다루는 좁은 계약을 같은 것으로 유지한다는 뜻이다. 재시도와 취소, React 렌더, 변이 콜백, 무한 페이지, 복원은 각각 독립적인 행동 테스트로 확인한다.
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/queryClient.ts#L78-L95)
 
-테스트를 바꿀 때는 단언을 지우는 대신 질문을 좁힌다. 데이터가 같은가를 확인하는 테스트로 프로미스 객체도 같은가를 대신 증명할 수는 없다. 반대로 두 프로미스 객체가 다르다는 이유만으로 네트워크 중복 제거가 실패했다고 판단해서도 안 된다. 원본 `Query.fetch`는 async 함수이므로 호출자가 받는 래퍼와 내부 Retryer 프로미스의 참조를 구분해야 한다.
+여기에 리액트 상태는 없습니다. 생성자는 두 캐시와 기본 옵션을 준비할 뿐이며, 컴포넌트가 몇 개 있는지도 모릅니다. 이 출발점을 기억하면 뒤의 코드가 덜 복잡해집니다. `useQuery`의 결과가 바뀌는 원인은 Context 값의 교체가 아니라 Query에서 Observer로, 다시 리액트 구독으로 이어지는 알림입니다.
 
-## 학습용 구현의 경계
+## 읽을 파일과 붙잡을 질문
 
-실습은 공개 API 호환 패키지가 아니다. 일반 JSON 형태의 키, 숫자 또는 `'static'` staleTime, 명시적 취소, 숫자·boolean 재시도, 앞으로 진행하는 페이지, 단순한 성공·오류 콜백을 중심으로 한다. 구조적 공유(structural sharing), 함수형 옵션 전반, 네트워크 모드 전체, 변이 scope 직렬화, 변이의 자동 GC와 복원, 역방향 페이지, 프레임워크별 스트리밍 전송 계층은 구현하지 않는다.
+각 장에서는 작은 라이브러리를 하나씩 덧붙이지 않습니다. 기준 버전의 연속된 소스 범위를 싣고, 그 줄을 지웠을 때 어떤 경우가 깨지는지 생각합니다. 실습도 설치된 실제 패키지를 import합니다. 파일 이름을 따라 읽되 앞뒤 호출 관계가 필요하면 다른 파일로 잠깐 이동합니다.
 
-특히 미니 React 어댑터는 키마다 Observer를 다시 만든다. 원본은 하나의 Observer가 키를 바꾸며 동작한다. 미니 변이는 콜백 자체가 실패하지 않는 계약으로 단순화하며, 원본의 오류 콜백 격리와 같은 모든 예외 분기를 재현하지 않는다. pending 프로미스를 담은 탈수 결과를 제공하더라도 그것을 `JSON.stringify`로 다른 프로세스에 보낼 수 있다는 뜻은 아니다. 이 차이는 해당 장에서 동작 순서와 함께 다시 밝힌다.
+| 장 | 읽을 중심 파일 | 붙잡을 구분 |
+| --- | --- | --- |
+| 1 | `query.ts` | 데이터 상태와 요청 상태 |
+| 2 | `subscribable.ts` | 리스너 등록과 자원 수명 |
+| 3 | `queryCache.ts`, `utils.ts`, `query.ts` | 같은 키와 부분 일치 |
+| 4 | `retryer.ts`, `query.ts` | 한 번의 실패와 최종 실패 |
+| 5 | `queryObserver.ts` | 공유 사실과 화면별 해석 |
+| 6 | `useBaseQuery.ts`, `QueryClientProvider.tsx` | 렌더와 구독의 시점 |
+| 7 | 다섯 Manager 파일 | 환경 사건과 실행 정책 |
+| 8 | `removable.ts` | 신선도와 보관 수명 |
+| 9 | Mutation 계열과 `queryClient.ts` | 변경 명령과 캐시 조정 |
+| 10 | `infiniteQueryBehavior.ts` | 페이지 요청과 쿼리 요청 |
+| 11 | `suspense.ts`, 오류 경계 파일 | 대기와 오류, 재시도 허가 |
+| 12 | `hydration.ts`, `HydrationBoundary.tsx` | 전달된 기록과 현재 작업 |
 
-이 부를 마치면 Query가 큰 객체라는 사실보다, 어떤 결정을 어느 계층에 두어야 하는지를 설명할 수 있어야 한다. 서버 응답의 사실은 Query, 화면의 선택은 Observer, React 수명은 어댑터, 외부 사건은 Manager에 둔다. 이후 원본의 추가 옵션을 읽을 때도 새 옵션이 이 책임 중 어디에 속하는지 먼저 찾으면 된다.
+표의 코어 파일은 `packages/query-core/src/`, 리액트 파일은 `packages/react-query/src/` 아래에 있습니다. 캡션의 경로는 이 원본 저장소를 기준으로 적습니다. 링크는 움직이는 브랜치가 아니라 위 커밋에 고정되어 있으므로 같은 코드를 다시 찾아갈 수 있습니다.
 
-## 시작 전 연습
+## boolean 하나로 묶지 않을 세 가지
 
-1. 앱의 상태 세 개를 골라 최종 소유자가 브라우저인지 서버인지 적는다. 화면에 표시되는 위치가 아니라 값의 권위가 어디에 있는지를 기준으로 한다.
-2. 데이터가 있으면서 요청도 진행 중인 화면을 그린다. 기존 목록을 유지하고 별도의 갱신 표시를 붙이는 방향으로 생각한다.
-3. 두 컴포넌트가 같은 데이터를 요구하는 상황에서 무엇을 공유해야 할지 적는다. 완료된 값뿐 아니라 진행 중 작업과 오류·갱신 시각까지 포함한다.
+첫째는 데이터와 요청입니다. 성공한 데이터가 있는 동안 다음 요청을 보낼 수 있으므로 `status: 'success'`와 `fetchStatus: 'fetching'`은 동시에 나타납니다. 백그라운드 요청이 실패하면 데이터가 남은 오류 상태도 가능합니다. 화면에서 로딩과 오류를 어떻게 표시할지는 이 두 축을 읽은 뒤에 결정해야 합니다.
+
+둘째는 신선도와 보관입니다. `staleTime`이 지났다는 사실은 서버에 다시 확인할 수 있다는 판단에 쓰입니다. 캐시를 즉시 지우라는 명령이 아닙니다. `gcTime`은 관찰자가 없는 항목의 보관 기간을 다룹니다. 두 시간을 합치면 오래된 데이터를 먼저 보여 주면서 갱신하는 선택을 잃습니다.
+
+셋째는 상태 변경과 알림입니다. 코어의 상태가 바뀌는 시점, Observer가 결과를 계산하는 시점, 리액트가 알림을 받아 다시 렌더하는 시점은 같지 않을 수 있습니다. `notifyManager.batch`가 등장한다고 그 안의 모든 코드가 나중에 실행되는 것도 아닙니다. 실제로 예약되는 호출이 무엇인지 7장에서 확인합니다.
+
+## 실습은 구현의 크기보다 질문을 줄입니다
+
+`labs/03-tanstack-query/`의 장별 테스트는 `@tanstack/query-core`와 `@tanstack/react-query` 5.104.4를 사용합니다. 테스트 이름은 본문에서 확인하려는 주장을 한국어 문장으로 적습니다. 두 요청이 공유되는지 보려면 반환된 프로미스의 참조만 비교하지 않고 실제 요청 함수가 몇 번 호출되는지 셉니다. 콜백 순서를 보려면 각 콜백이 기록한 배열을 비교합니다.
+
+시간이 규칙인 테스트에는 가짜 타이머를 쓰고, 응답 순서는 테스트가 직접 완료하는 프로미스로 정합니다. 실제 네트워크가 우연히 빨리 끝나기를 기다리지 않습니다. 루트에서 `npx vitest run labs/03-tanstack-query`로 실습을, `npx tsc --noEmit -p tsconfig.json`으로 타입을 검사할 수 있습니다. 본문 인용은 `npm run check:links`와 `npm run check:book`, 문체는 `npm run check:style`로 확인합니다.
+
+## 정리하면
+
+- Query는 응답뿐 아니라 그 응답을 둘러싼 상태와 실행을 보관합니다.
+- Cache는 공유할 대상을 찾고, Observer는 화면마다 그 대상을 해석합니다.
+- 리액트 연결과 환경 감지는 코어의 바깥 경계에서 이루어집니다.
+- 실습은 실제 패키지에 작은 입력을 주어 본문의 주장을 확인합니다.
+
+제가 이 구조에서 배우고 싶은 것은 요청 코드를 짧게 쓰는 요령보다 서로 다른 판단을 분리하는 방법입니다. 한 객체가 모든 결정을 떠안지 않아야 기능이 늘어도 기존 의미를 지킬 수 있습니다. 첫 장에서는 그 출발점으로, Query가 왜 데이터와 요청 상태를 따로 저장하는지 읽어 보겠습니다.

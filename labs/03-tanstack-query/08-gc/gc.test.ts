@@ -1,50 +1,82 @@
+import { QueryClient, QueryObserver } from '@tanstack/query-core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { deferred } from '../01-server-state/fakeFetcher'
-import { QueryClient } from '../mini/queryClient'
-import { QueryObserver } from '../mini/queryObserver'
+import { deferred } from '../01-server-state/deferred'
 
-beforeEach(() => vi.useFakeTimers())
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() })
+let client: QueryClient
+beforeEach(() => { vi.useFakeTimers(); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }) })
+afterEach(() => { client.clear(); vi.clearAllTimers(); vi.useRealTimers() })
 
-it('GC: final observer leaves -> remove only after gcTime', async () => {
-  const client = new QueryClient()
-  const observer = new QueryObserver(client, {
-    queryKey: ['x'], initialData: 1, gcTime: 100, staleTime: Infinity,
-  })
-  const stop = observer.subscribe(() => {})
-  await vi.advanceTimersByTimeAsync(1000)
-  expect(client.queryCache.getAll()).toHaveLength(1)
+it('마지막 Observer가 떠난 뒤 gcTime 경계에서만 제거된다', async () => {
+  const observer = new QueryObserver(client, { queryKey: ['gc'], initialData: 1, enabled: false, gcTime: 100 })
+  const unsubscribe = observer.subscribe(() => {})
 
-  stop()
+  unsubscribe()
+
   await vi.advanceTimersByTimeAsync(99)
-  expect(client.queryCache.getAll()).toHaveLength(1)
+  expect(client.getQueryData(['gc'])).toBe(1)
   await vi.advanceTimersByTimeAsync(1)
-
-  expect(client.queryCache.getAll()).toHaveLength(0)
+  expect(client.getQueryCache().find({ queryKey: ['gc'] })).toBeUndefined()
 })
 
-it('GC: request outlives gcTime -> retain until idle and reschedule', async () => {
-  const client = new QueryClient()
+it('재구독은 이전 GC를 취소하고 다음 해제부터 새 기간을 센다', async () => {
+  const observer = new QueryObserver(client, { queryKey: ['again'], initialData: 1, enabled: false, gcTime: 100 })
+  observer.subscribe(() => {})()
+  await vi.advanceTimersByTimeAsync(60)
+  const unsubscribe = observer.subscribe(() => {})
+  await vi.advanceTimersByTimeAsync(100)
+  expect(client.getQueryData(['again'])).toBe(1)
+
+  unsubscribe()
+
+  await vi.advanceTimersByTimeAsync(99)
+  expect(client.getQueryData(['again'])).toBe(1)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(client.getQueryData(['again'])).toBeUndefined()
+})
+
+it('요청이 gcTime보다 길면 완료 후 새 GC 기간을 기다린다', async () => {
   const gate = deferred<number>()
-  const query = client.queryCache.build({ queryKey: ['x'], gcTime: 10, queryFn: () => gate.promise })
-  const pending = query.fetch()
+  const observer = new QueryObserver(client, { queryKey: ['fetching'], initialData: 1, enabled: false, queryFn: () => gate.promise, gcTime: 10 })
+  const unsubscribe = observer.subscribe(() => {})
+  const pending = observer.refetch()
+  unsubscribe()
+  await vi.advanceTimersByTimeAsync(20)
+  expect(client.getQueryState(['fetching'])?.fetchStatus).toBe('fetching')
 
-  await vi.advanceTimersByTimeAsync(10)
-  expect(client.queryCache.getAll()).toHaveLength(1)
-  gate.resolve(1)
+  gate.resolve(2)
   await pending
-  await vi.advanceTimersByTimeAsync(10)
 
-  expect(client.queryCache.getAll()).toHaveLength(0)
+  await vi.advanceTimersByTimeAsync(9)
+  expect(client.getQueryData(['fetching'])).toBe(2)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(client.getQueryData(['fetching'])).toBeUndefined()
 })
 
-it('GC: later options request shorter lifetime -> longest lifetime retained', () => {
-  const client = new QueryClient()
-  const query = client.queryCache.build({ queryKey: ['x'], gcTime: 100 })
+it('새 옵션의 짧은 gcTime은 Query가 기억한 긴 기간을 줄이지 못한다', () => {
+  const query = client.getQueryCache().build(client, { queryKey: ['long'], gcTime: 100 })
 
-  query.setOptions({ queryKey: ['x'], gcTime: 200 })
-  query.setOptions({ queryKey: ['x'], gcTime: 10 })
+  query.setOptions({ queryKey: ['long'], gcTime: 10 })
 
-  expect(query.gcTime).toBe(200)
-  client.clear()
+  expect(query.gcTime).toBe(100)
+})
+
+it('enabled가 false여도 구독된 Observer는 Query의 GC를 막는다', async () => {
+  const observer = new QueryObserver(client, { queryKey: ['disabled'], initialData: 1, enabled: false, gcTime: 0 })
+  const unsubscribe = observer.subscribe(() => {})
+
+  await vi.advanceTimersByTimeAsync(100)
+
+  expect(client.getQueryData(['disabled'])).toBe(1)
+  unsubscribe()
+  expect(client.getQueryData(['disabled'])).toBe(1)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.getQueryData(['disabled'])).toBeUndefined()
+})
+
+it('한 번도 구독하지 않은 Query도 생성 시 예약한 GC로 제거된다', async () => {
+  client.getQueryCache().build(client, { queryKey: ['unused'], gcTime: 10 })
+
+  await vi.advanceTimersByTimeAsync(10)
+
+  expect(client.getQueryCache().find({ queryKey: ['unused'] })).toBeUndefined()
 })

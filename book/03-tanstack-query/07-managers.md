@@ -1,157 +1,367 @@
-# 7장. 환경의 사건을 코어의 언어로 바꾼다
+# 7장. 브라우저의 사건을 쿼리의 언어로 바꿉니다
 
-이 장의 질문은 “Query가 브라우저와 타이머를 직접 다루지 않게 하려면 어디에 경계를 둘 것인가”다. 알림 예약, 가시성, 연결 상태, 타이머, 서버 환경 판단을 각각의 Manager로 분리한다. 이름이 비슷해도 이 다섯 객체의 역할은 다르다.
+저는 처음 Manager라는 이름의 파일들을 모아 놓고 하나의 큰 환경 객체를 예상했습니다. 하지만 `notifyManager`는 브라우저 연결을 모르고, `onlineManager`는 타이머를 만들지 않았습니다. `timeoutManager`가 있는데도 알림의 기본 예약은 그 객체를 거치지 않는 별도 함수를 사용했습니다. 이름이 비슷하다는 이유로 하나의 추상화라고 생각하면 오히려 코드가 이해되지 않았습니다.
 
-## Manager를 만능 전역 객체로 만들지 않는다
+이 다섯 파일은 서로 다른 외부 조건을 코어가 사용할 수 있는 작은 계약으로 바꿉니다. 알림은 언제 전달할지, 화면은 보이는지, 연결은 가능한지, 시간을 누가 예약할지, 현재 환경을 서버로 취급할지를 각각 다룹니다. 이번 장에서는 이 경계들을 따로 읽고, 실제 요청 정책은 어디에 남아 있는지 확인하겠습니다.
 
-Query 내부에서 document.visibilityState를 읽고 window에 이벤트를 등록하며 setTimeout도 직접 부르면 작은 구현은 가능하다. 그러나 Query가 수천 개 있으면 각각 같은 브라우저 사건을 듣게 될 수 있다. 테스트에서 환경을 제어하려고 전역 객체를 여러 곳에서 덮어써야 하며, 브라우저가 아닌 환경에서 어떤 코드가 실행되는지도 추적하기 어려워진다.
+## batch는 상태 변경을 뒤로 미루지 않습니다
 
-관리자 계층은 외부 사건의 해석을 한곳에 둔다. FocusManager는 현재 앱을 집중된 상태로 볼지 알리고, OnlineManager는 요청을 실행할 연결 상태를 알린다. TimeoutManager는 타이머 제공자를 교체할 경계다. EnvironmentManager는 실행 환경을 서버로 취급할지 판단한다. NotifyManager는 상태 변경 알림을 언제 어떻게 예약할지 담당한다.
-
-이 중 FocusManager와 OnlineManager는 구독 가능한 상태를 가진다. TimeoutManager는 시간의 흐름 자체를 저장하지 않고 타이머 API를 위임한다. EnvironmentManager는 요청 데이터나 온라인 여부가 아니라 서버 판정 함수를 보유한다. NotifyManager는 Query 목록을 모르며 콜백 큐만 다룬다. 역할을 구별해야 “관리자에서 모든 것을 처리한다”는 불명확한 설계를 피할 수 있다.
-
-## batch는 상태 변경을 늦추지 않는다
-
-알림을 묶는다는 말을 가장 먼저 정확히 해야 한다. Query가 action을 dispatch하면 state는 즉시 바뀐다. notifyManager.batch 안에 있다고 그 쓰기가 transaction 종료까지 보류되는 것은 아니다. batch가 관리하는 것은 schedule로 예약된 통지의 큐다.
-
-`labs/03-tanstack-query/mini/notifyManager.ts`
+앞 장들에서 `notifyManager.batch`가 여러 번 등장했습니다. 이 이름만 보면 그 안의 콜백 전체를 다음 틱에 실행한다고 생각하기 쉽습니다. 하지만 원본은 콜백을 즉시 실행하고 중첩 횟수를 관리합니다.
 
 ```ts
-  const schedule = (callback: () => void) => {
-    if (depth > 0) {
+// =======================
+// 예제 7.1: 중첩된 batch의 실행과 종료 (packages/query-core/src/notifyManager.ts 69~81행)
+// =======================
+    batch: <T>(callback: () => T): T => {
+      let result
+      transactions++
+      try {
+        result = callback()
+      } finally {
+        transactions--
+        if (!transactions) {
+          flush()
+        }
+      }
+      return result
+    },
+```
+
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/notifyManager.ts#L69-L81)
+
+`transactions`를 늘린 다음 `callback()`을 그 자리에서 호출합니다. 끝나면 횟수를 줄이고 가장 바깥 batch가 끝났을 때만 `flush`합니다. 콜백의 반환값도 그대로 돌려줍니다. 그러므로 `batch` 안에서 Query state를 바꾸면 state는 즉시 바뀝니다. 뒤로 미뤄지는 것은 그 안에서 별도로 schedule된 알림입니다.
+
+이 차이는 테스트에서도 중요합니다. `setQueryData` 직후 캐시 데이터는 새 값인데 DOM은 아직 옛 값일 수 있습니다. 코어 상태 변경은 이미 끝났고, 리액트에 전달할 알림은 예약되어 있기 때문입니다. 이것을 상태가 비동기적으로 저장된다고 설명하면 직접 캐시를 읽는 코드의 동작과 맞지 않습니다. 저장 시점과 관찰자에게 실행 기회를 주는 시점을 나누어야 합니다.
+
+또 `finally` 안에서 횟수를 줄입니다. 콜백이 오류를 던져도 중첩 상태가 영원히 남아 이후 알림을 가두지 않도록 한 것입니다. 하지만 이 이름의 transaction을 데이터베이스 트랜잭션으로 받아들여서는 안 됩니다. 콜백이 오류를 던졌다고 이미 바뀐 Query state를 되돌리는 코드는 없습니다. 여기서 관리하는 것은 알림 큐의 묶음 경계입니다.
+
+비동기 콜백을 넣으면 어떨까요? `callback()`이 프로미스를 반환해도 `batch`가 그것을 await하는 코드는 없습니다. 프로미스를 반환한 시점에 finally가 실행되고 배치 경계가 닫힙니다. 따라서 비동기 작업의 전체 기간을 하나의 batch로 묶는다고 생각하면 안 됩니다. 이 함수의 제네릭 반환 타입은 값을 보존하기 위한 것이지 비동기 수명을 자동으로 확장하는 장치가 아닙니다.
+
+## schedule과 flush가 실제 예약을 합니다
+
+알림을 나중으로 보내는 함수는 `schedule`입니다. 현재 batch 안인지에 따라 큐에 넣거나 스케줄러를 바로 부릅니다.
+
+```ts
+// =======================
+// 예제 7.2: 알림을 모으고 원래 큐를 비우는 순서 (packages/query-core/src/notifyManager.ts 37~58행)
+// =======================
+  const schedule = (callback: NotifyCallback): void => {
+    if (transactions) {
       queue.push(callback)
     } else {
-      scheduler(() => notify(callback))
+      scheduleFn(() => {
+        notifyFn(callback)
+      })
+    }
+  }
+  const flush = (): void => {
+    const originalQueue = queue
+    queue = []
+    if (originalQueue.length) {
+      scheduleFn(() => {
+        batchNotifyFn(() => {
+          originalQueue.forEach((callback) => {
+            notifyFn(callback)
+          })
+        })
+      })
     }
   }
 ```
 
-batch 밖이면 scheduler에 바로 전달한다. batch 안이면 현재 queue에 넣는다. 여기서 바로 전달한다는 말도 동기 실행이라는 뜻은 아니다. 기본 scheduler는 setTimeout 0이므로 다음 예약 시점에 실행된다. schedule 자체와 callback 실행을 구분해야 한다.
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/notifyManager.ts#L37-L58)
 
-batch는 중첩 깊이를 늘리고 callback을 즉시 실행한다. 종료 시 깊이를 줄여 가장 바깥 batch가 끝났을 때 큐를 예약한다. 내부 batch마다 큐를 비우면 외부 작업이 아직 끝나지 않은 상태에서 여러 번 예약할 수 있다. 깊이 카운터는 하나의 트랜잭션처럼 경계를 묶되 데이터 저장의 원자성이나 rollback까지 제공하지는 않는다.
+batch 안에서는 콜백을 배열에 쌓습니다. 바깥 batch가 끝나면 `flush`가 그 배열을 `originalQueue`로 잡고 현재 큐를 새 배열로 바꿉니다. 그런 다음 원래 큐를 처리할 작업을 예약합니다. 알림을 전달하는 도중 새로운 알림이 생겨도 이미 처리 중인 배열에 무작정 섞이지 않도록 경계를 만드는 것입니다.
 
-`labs/03-tanstack-query/mini/notifyManager.ts`
+이 큐는 동일한 콜백을 Set처럼 중복 제거하지 않습니다. 두 번 schedule하면 두 번의 호출이 배열에 남습니다. 한 번의 묶음으로 전달된다는 사실과 호출 횟수가 한 번으로 줄어든다는 사실은 다릅니다. 프레임워크가 여러 알림 뒤 하나의 렌더로 모을 수는 있지만, NotifyManager 자체가 모든 중복 함수를 지우는 것은 아닙니다.
+
+`notifyFn`은 개별 알림을 감싸고, `batchNotifyFn`은 한 큐의 전달 전체를 감쌉니다. 테스트에서 개별 알림을 `act`로 감싸거나 다른 프레임워크의 배치 함수를 연결할 수 있는 두 자리입니다. 코어는 특정 프레임워크를 import하지 않고 함수를 통해 그 실행 문맥만 빌립니다. 같은 캐시 엔진을 리액트 밖에서도 사용할 수 있는 이유 중 하나입니다.
+
+기본값은 두 함수 모두 전달받은 콜백을 그대로 호출합니다. 따라서 batch라는 이름이 있다고 특별한 리액트 전용 최적화가 항상 설치되어 있다고 가정하면 안 됩니다. 기본 코어 동작과 어댑터 또는 사용자가 주입한 동작을 구분해야 합니다. 이 파일은 가능한 연결 지점을 제공하고, 실제 어떤 함수를 넣을지는 사용하는 환경이 결정합니다.
+
+## batchCalls는 인자를 가진 호출을 예약으로 바꿉니다
+
+리액트 어댑터가 사용한 `batchCalls`는 일반 함수를 예약되는 함수로 감쌉니다. 인자도 클로저로 함께 보관합니다.
 
 ```ts
-    batch<T>(callback: () => T): T {
-      depth++
-      try {
-        return callback()
-      } finally {
-        depth--
-        if (depth === 0 && queue.length > 0) {
-          const pending = queue
-          queue = []
-          scheduler(() => batchNotify(() => pending.forEach(notify)))
-        }
+// =======================
+// 예제 7.3: 호출을 예약하는 래퍼 (packages/query-core/src/notifyManager.ts 87~95행)
+// =======================
+    batchCalls: <T extends Array<unknown>>(
+      callback: BatchCallsCallback<T>,
+    ): BatchCallsCallback<T> => {
+      return (...args) => {
+        schedule(() => {
+          callback(...args)
+        })
       }
     },
 ```
 
-finally는 장식이 아니다. callback이 throw해도 깊이를 복구하고 이미 큐에 들어간 통지를 처리해야 한다. 깊이가 잘못 남으면 이후 모든 schedule이 영원히 batch 안이라고 생각하고 큐에만 쌓일 수 있다. 또한 현재 큐를 pending으로 옮기고 새 빈 큐를 만드는 순서 덕분에 통지 중 새 schedule이 들어와도 현재 전달 목록과 다음 목록이 섞이지 않는다.
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/notifyManager.ts#L87-L95)
 
-## batchCalls와 세 가지 교체 지점
+원래 콜백을 직접 부르지 않고 `schedule`에 다시 콜백을 넘깁니다. 그래서 Observer가 이 래퍼를 동기적으로 호출해도 실제 `onStoreChange`는 스케줄러의 시점에 실행됩니다. 앞에서 QueryCache의 직접 리스너는 즉시 실행된다고 읽은 내용과 모순되지 않습니다. 어느 함수가 래퍼를 거치는지에 따라 통지의 시간이 달라집니다.
 
-batchCalls는 함수를 받아 “호출할 때 schedule하는 함수”를 반환한다. 전달받은 인자는 그 호출의 closure에 보존된다. 6장의 React 바인딩은 onStoreChange를 이 래퍼에 넣어 Observer의 동기 알림을 React 변경 신호의 예약으로 연결했다.
+기본 스케줄러는 `systemSetTimeoutZero`입니다. 이것은 `setTimeout(callback, 0)`을 사용하는 함수이지 마이크로태스크를 사용하는 함수가 아닙니다. 프로미스 반응이 끝났다는 이유만으로 기본 알림 큐까지 모두 처리되었다고 볼 수 없습니다. 테스트가 데이터 프로미스를 기다린 다음에도 가짜 타이머의 알림 작업을 처리해야 할 수 있는 이유입니다.
 
-NotifyManager는 scheduler, notify 함수, batchNotify 함수를 구분한다. scheduler는 언제 실행할지 정한다. notify는 개별 알림을 감싸는 경계다. batchNotify는 한 큐의 실행 전체를 감싸는 경계다. 테스트에서 notify를 act로 감싸거나 다른 프레임워크가 자기 배치 함수를 넣을 수 있지만 각 함수의 시간·범위 계약은 다르다.
+스케줄러를 `queueMicrotask`로 바꾸면 예약 시점의 의미도 달라집니다. 원본은 이를 허용하지만 어느 쪽이 모든 앱에서 더 낫다고 정하지 않습니다. 렌더링 시스템의 배치 경계와 다른 예약 작업의 순서가 함께 바뀌므로, 성능 설정을 바꿀 때는 결과만 아니라 알림 순서도 확인해야 합니다. 실습에서는 기본 규칙을 유지해 본문과 같은 경계를 관찰합니다.
 
-원본 [createNotifyManager](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/notifyManager.ts#L26-L103)는 queue와 transactions를 가진다. 기본 notifyFn과 batchNotifyFn은 callback을 그냥 실행한다. 모든 알림을 라이브러리 자체가 자동으로 하나의 React 렌더로 합친다고 단정하지 않는다. 이 계층은 통지의 예약과 묶음을 제공하고 실제 프레임워크 렌더 정책은 다른 경계와 함께 결정된다.
+원본 `notifyManager.test.tsx`는 중첩 batch에서 알림이 전달되는 경우와 콜백이 오류를 던져도 큐가 처리되는 경우를 확인합니다. 이 테스트를 읽으면 이 객체의 핵심이 데이터 변경을 원자적으로 만드는 것이 아니라 알림 경계의 균형을 유지하는 것임을 알 수 있습니다. 오류가 나도 transactions가 원래 값으로 돌아가야 다음 작업이 정상적으로 예약됩니다.
 
-원본 `packages/query-core/src/notifyManager.ts` — [기본 scheduler](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/notifyManager.ts#L3-L19)
+## FocusManager가 말하는 포커스는 가시성에 가깝습니다
+
+이제 시간 예약에서 브라우저 사건으로 이동하겠습니다. FocusManager는 이름과 달리 기본 설정에서 창의 focus 이벤트를 등록하지 않습니다. 현재 버전의 코드는 `visibilitychange`를 듣습니다.
 
 ```ts
-export const defaultScheduler: ScheduleFunction = systemSetTimeoutZero
+// =======================
+// 예제 7.4: 기본 가시성 이벤트 설치 (packages/query-core/src/focusManager.ts 20~37행)
+// =======================
+  constructor() {
+    super()
+    this.#setup = (onFocus) => {
+      // addEventListener does not exist in React Native, but window does
+      // oxlint-disable-next-line typescript/no-unnecessary-condition
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        const listener = () => onFocus()
+        // Listen to visibilitychange
+        window.addEventListener('visibilitychange', listener, false)
+
+        return () => {
+          // Be sure to unsubscribe if a new handler is set
+          window.removeEventListener('visibilitychange', listener)
+        }
+      }
+      return
+    }
+  }
 ```
 
-이 함수가 timeoutManager를 사용하지 않는다는 점은 뒤에서 다시 확인한다. 같은 setTimeout처럼 보여도 짧은 통지 tick과 장기 타이머 제공자를 다른 경계로 둔 것이다.
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/focusManager.ts#L20-L37)
 
-## FocusManager의 focus는 document 가시성이다
+브라우저 이벤트가 오면 콜백을 인자 없이 호출합니다. 그러면 Manager가 현재 가시성을 다시 판단하고 구독자에게 알립니다. Query가 직접 document를 읽거나 각자 브라우저 리스너를 설치하지 않습니다. 여러 Query의 공통 환경 신호를 한곳에서 받아 코어의 boolean으로 바꾸는 것입니다.
 
-“창 포커스 시 재요청”이라는 표현만 보고 window의 focus 이벤트를 듣는다고 기억하기 쉽다. 기준 버전 원본 [FocusManager 생성자](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/focusManager.ts#L20-L36)는 window의 visibilitychange를 듣는다. 현재 가시성을 통해 focused 값을 판단한다.
+원본 주석은 리액트 네이티브에서 window는 있어도 addEventListener는 없을 수 있다고 설명합니다. 그래서 window의 존재뿐 아니라 이벤트 메서드도 확인합니다. 브라우저에서 당연해 보이는 전역 객체가 모든 실행 환경에서 같은 기능을 갖는다고 가정하지 않은 것입니다. 이 검사는 Query의 비즈니스 로직 곳곳이 아니라 환경 경계에 모여 있습니다.
 
-명시적으로 setFocused(boolean)을 호출하면 그 값을 우선하고, undefined로 돌리면 document.visibilityState가 hidden인지 확인한다. document가 없는 환경에서도 접근할 수 있도록 선택적 접근을 사용한다. focus라는 도메인 값과 브라우저 이벤트 하나를 일대일로 고정하지 않은 구조다.
-
-실습 FocusManager도 같은 핵심을 구현한다. 첫 구독에서 visibilitychange listener를 등록하고 마지막 구독 해제에서 제거한다. setFocused는 테스트가 document 속성을 억지로 바꾸지 않고 환경 사건을 발생시키게 해 준다. 동일한 값을 반복 설정하면 변경 통지를 반복하지 않는다.
-
-원본은 [setEventListener](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/focusManager.ts#L84-L96)를 제공해 이벤트 연결 자체를 교체할 수 있다. 이전 cleanup을 실행한 뒤 새 setup을 설치한다. React Native 같은 환경에서 앱 활성 상태를 같은 focused 언어로 전달할 수 있는 확장 지점이다. 미니 구현은 브라우저 기본 연결과 수동 상태 설정만 제공한다.
-
-## OnlineManager는 네트워크 요청의 성공을 예언하지 않는다
-
-원본 OnlineManager는 초기 온라인 상태를 true로 두고 window의 online/offline 사건을 듣는다. [원본 생성자와 구독](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/onlineManager.ts#L15-L57)을 보면 navigator.onLine을 초기값으로 읽는 코드가 없다. 이 버전의 실제 선택을 소스에서 확인해야 한다.
-
-online이 true여도 특정 서버가 응답한다는 뜻은 아니다. 요청 실행을 시도할 수 있다는 환경 신호다. DNS, 서버 오류, 인증 실패, 응답 거부는 실제 요청 결과로 처리한다. 반대로 offline 신호에서는 기본 네트워크 정책상 새로운 요청을 잠시 기다릴 수 있다. 환경 신호와 최종 성공 여부를 혼동하지 않는다.
-
-실습 OnlineManager는 true로 시작하고 setOnline이 변경을 알린다. 첫 listener가 붙으면 online/offline 이벤트를 등록하며 마지막 해제에서 둘 다 제거한다. 두 이벤트 중 하나만 정리하는 실수는 이후 mount에서 중복 callback을 만들 수 있으므로 cleanup에 등록과 같은 쌍을 유지한다.
-
-원본도 custom setEventListener를 제공한다. 플랫폼별 연결 정보를 하나의 boolean으로 변환하는 것은 그 setup의 책임이다. Query는 브라우저의 이벤트 이름이나 네이티브 네트워크 API를 알 필요 없이 isOnline과 구독 결과를 사용한다.
-
-## 환경 사건에서 Query까지
-
-Manager가 상태를 바꾼다고 모든 Query가 자동으로 요청되는 것은 아니다. Client가 Manager를 구독해야 하고, 사건을 캐시에 전달하며, Query가 Observer의 정책을 확인해야 한다. 이 연결을 단계별로 읽는다.
-
-첫째, Provider가 Client.mount를 호출한다. 둘째, Client는 focus와 online Manager를 구독한다. 셋째, focused 또는 online이 true인 사건이 오면 Cache의 Query들에 전달한다. 넷째, Query는 요청이 필요한 Observer를 찾아 refetch하고 일시 정지된 Retryer를 continue한다. 다섯째, Retryer는 실행 조건을 다시 확인한다.
-
-원본 [Query.onFocus와 onOnline](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/query.ts#L583-L606)은 Observer 하나를 찾고 `cancelRefetch: false`로 재요청한 다음 Retryer를 계속한다. 이미 실행 중인 요청을 환경 사건마다 취소하지 않고 공유하도록 하는 선택이다. 미니 Query는 항상 inFlight를 공유하므로 같은 목적을 더 단순한 호출로 달성한다.
-
-Client의 mount 횟수와 Manager의 listener 수는 다른 층의 참조 수다. 같은 Client를 Provider 두 개가 공유하면 Client는 Manager에 한 번만 구독한다. 다른 Client 두 개가 있으면 Manager에는 두 listener가 있지만 브라우저 이벤트는 Manager에서 한 벌만 등록한다. 전역 사건이 Query 수만큼 등록되지 않게 경계를 나눈 것이다.
-
-## TimeoutManager가 바꾸는 것은 시간의 구현이다
-
-gcTime이나 staleTime이 생기면 많은 타이머를 사용할 수 있다. 전역 setTimeout을 모든 위치에서 직접 부르면 제공자 교체나 테스트 제어가 어렵다. TimeoutManager는 타이머 생성과 제거를 한 쌍의 API로 위임한다.
-
-`labs/03-tanstack-query/mini/timeoutManager.ts`
+`setFocused`에 boolean을 주면 현재 판단을 명시적으로 덮어쓰고, undefined를 주면 기본 가시성 확인으로 돌아갑니다. 그래서 테스트나 다른 플랫폼에서 환경 신호를 직접 제공할 수 있습니다. 이때 true와 false뿐 아니라 undefined에도 별도의 의미가 있습니다. 자동 판단과 명시적 값의 구분을 위해 세 번째 상태를 사용한 것입니다.
 
 ```ts
-const defaultProvider: TimeoutProvider = {
+// =======================
+// 예제 7.5: 현재 포커스 판단 (packages/query-core/src/focusManager.ts 130~138행)
+// =======================
+  isFocused(): boolean {
+    if (typeof this.#focused === 'boolean') {
+      return this.#focused
+    }
+
+    // document global can be unavailable in react native
+    // oxlint-disable-next-line typescript/no-unnecessary-condition
+    return globalThis.document?.visibilityState !== 'hidden'
+  }
+```
+
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/focusManager.ts#L130-L138)
+
+기본 판단은 document가 hidden인지 봅니다. document가 없는 환경에서는 optional chaining 결과가 undefined이므로 hidden과 다르게 판단됩니다. 서버나 네이티브 환경에서 document가 없다는 이유로 항상 비활성 상태에 갇히지 않도록 한 기본값입니다. 실제 서버 환경의 재시도와 타이머 정책은 뒤에서 볼 EnvironmentManager가 별도로 결정합니다.
+
+`setFocused`는 저장된 값이 달라질 때 알립니다. 반면 이벤트 설치 함수가 인자 없이 `onFocus`를 호출하면 현재 판단값을 다시 알려 줄 수 있습니다. 값의 변경과 환경 사건 자체가 완전히 같은 경로는 아닙니다. 자동 재요청은 그 사건을 받은 Query가 자신의 Observer 정책으로 판단하므로, Manager가 모든 중복 사건을 데이터 변경처럼 제거할 필요는 없습니다.
+
+## OnlineManager는 연결을 확인하는 서버가 아닙니다
+
+OnlineManager의 초기값은 true입니다. 시작 시 navigator.onLine을 읽어서 확정하는 코드가 아니라, online과 offline 이벤트를 받아 값을 바꿉니다. 따라서 이 값은 특정 API 서버가 반드시 응답한다는 보증이 아닙니다. 요청을 시작하거나 재개할지 판단하는 환경 신호입니다.
+
+```ts
+// =======================
+// 예제 7.6: 연결 상태의 기본값과 브라우저 이벤트 (packages/query-core/src/onlineManager.ts 15~42행)
+// =======================
+export class OnlineManager extends Subscribable<Listener> {
+  #online = true
+  #cleanup?: () => void
+
+  #setup: SetupFn
+
+  constructor() {
+    super()
+    this.#setup = (onOnline) => {
+      // addEventListener does not exist in React Native, but window does
+      // oxlint-disable-next-line typescript/no-unnecessary-condition
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        const onlineListener = () => onOnline(true)
+        const offlineListener = () => onOnline(false)
+        // Listen to online
+        window.addEventListener('online', onlineListener, false)
+        window.addEventListener('offline', offlineListener, false)
+
+        return () => {
+          // Be sure to unsubscribe if a new handler is set
+          window.removeEventListener('online', onlineListener)
+          window.removeEventListener('offline', offlineListener)
+        }
+      }
+
+      return
+    }
+  }
+```
+
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/onlineManager.ts#L15-L42)
+
+브라우저가 온라인이라고 해도 인증이 만료되거나 서버가 실패할 수 있습니다. 반대로 앱이 사용하는 캐시 계층에서 오프라인으로도 값을 얻을 수 있습니다. 그래서 Retryer에는 `networkMode`가 있고, 온라인 여부를 언제 조건으로 사용할지 정책을 정합니다. Manager는 이 모드마다 다른 답을 만드는 대신 자신이 아는 연결 상태만 제공합니다.
+
+```ts
+// =======================
+// 예제 7.7: 연결 상태가 바뀔 때의 통지 (packages/query-core/src/onlineManager.ts 96~113행)
+// =======================
+  setOnline(online: boolean): void {
+    const changed = this.#online !== online
+
+    if (changed) {
+      this.#online = online
+      this.listeners.forEach((listener) => {
+        listener(online)
+      })
+    }
+  }
+
+  /**
+   * `isOnline` can be used to get the current online state.
+   * @returns `true` if online.
+   */
+  isOnline(): boolean {
+    return this.#online
+  }
+```
+
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/onlineManager.ts#L96-L113)
+
+같은 값으로 다시 설정하면 알리지 않습니다. 다른 값이면 먼저 내부 상태를 바꾸고 리스너에게 새 boolean을 전달합니다. 구독자가 콜백 안에서 `isOnline()`을 읽어도 전달받은 값과 같은 상태를 보게 됩니다. 상태를 먼저 확정하고 알리는 순서는 Query state 변경에서도 보았던 기본 계약입니다.
+
+환경 이벤트 등록 함수를 교체할 수도 있습니다. 새 함수를 설치하기 전에 이전 정리 함수를 호출하므로 예전 온라인 판정과 새 판정이 동시에 사건을 보내지 않게 합니다. 외부 장치나 네이티브 연결 API를 쓰는 환경에서도 코어는 같은 boolean 계약을 유지할 수 있습니다. 단, 정리 함수를 반환하지 않는 설치 코드는 자신의 외부 리스너를 제대로 해제할 방법을 잃을 수 있습니다.
+
+여기까지 읽으면 Manager가 Query를 직접 재요청하지 않는다는 점이 보입니다. Manager의 리스너 중 하나인 Client가 사건을 받고, Cache가 각 Query에 전달하고, Query가 요청을 원하는 Observer를 찾습니다. 외부 사건과 실행 정책 사이에 층이 있는 이유는 같은 포커스 사건에도 어떤 Query는 신선하고 어떤 Query는 비활성이고 어떤 Query는 이미 실행 중일 수 있기 때문입니다.
+
+## TimeoutManager는 시간의 정책보다 제공자를 바꿉니다
+
+신선도 타이머, 재시도 지연, GC는 모두 시간을 기다립니다. 이들을 플랫폼의 전역 타이머 함수에 바로 묶는 대신 TimeoutManager를 통하면 환경에 맞는 제공자를 지정할 수 있습니다. 기본 제공자는 여전히 일반적인 setTimeout과 setInterval을 사용합니다.
+
+```ts
+// =======================
+// 예제 7.8: 전역 함수를 늦게 읽는 기본 타이머 제공자 (packages/query-core/src/timeoutManager.ts 51~69행)
+// =======================
+export const defaultTimeoutProvider: TimeoutProvider = {
+  // We need the wrapper function syntax below instead of direct references to
+  // global setTimeout etc.
+  //
+  // BAD: `setTimeout: setTimeout`
+  // GOOD: `setTimeout: (cb, delay) => setTimeout(cb, delay)`
+  //
+  // If we use direct references here, then anything that wants to spy on or
+  // replace the global setTimeout (like tests) won't work since we'll already
+  // have a hard reference to the original implementation at the time when this
+  // file was imported.
   setTimeout: (callback, delay) => setTimeout(callback, delay),
-  clearTimeout: (timer) => clearTimeout(timer),
+  clearTimeout: (timeoutId) =>
+    clearTimeout(timeoutId as SystemTimerId | undefined),
+
+  setInterval: (callback, delay) => setInterval(callback, delay),
+  clearInterval: (intervalId) =>
+    clearInterval(intervalId as SystemTimerId | undefined),
 }
 ```
 
-래퍼 함수라는 모양이 중요하다. 모듈 로딩 시 `setTimeout: setTimeout`으로 참조를 저장하면 나중에 테스트가 전역 타이머를 교체해도 예전 함수가 남는다. 호출할 때 현재 전역 함수를 찾도록 래퍼를 두면 `vi.useFakeTimers()`가 적용된 함수로 위임할 수 있다. 원본 [defaultTimeoutProvider](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/timeoutManager.ts#L57-L78)의 주석과 코드가 이 이유를 직접 설명한다.
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/timeoutManager.ts#L51-L69)
 
-원본 제공자는 setInterval과 clearInterval도 지원하고, 숫자 또는 숫자로 변환 가능한 객체 타이머 ID를 받는다. [setTimeoutProvider](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/timeoutManager.ts#L125-L153)는 이미 사용한 제공자를 실행 도중 바꾸면 개발 환경에서 경고한다. 서로 다른 제공자가 같은 숫자 ID를 쓴다면 이전 제공자의 타이머를 새 제공자로 지울 수 없기 때문이다.
+주석은 왜 함수를 그대로 대입하지 않고 래퍼를 쓰는지 자세히 설명합니다. 모듈을 import할 때 `setTimeout` 참조를 고정해 두면 나중에 테스트가 전역 타이머를 바꾸어도 예전 함수를 계속 부르게 됩니다. `(callback, delay) => setTimeout(callback, delay)`로 감싸면 호출할 때 현재 전역 함수를 읽습니다. 이 작은 차이 덕분에 라이브러리를 먼저 import한 뒤 `vi.useFakeTimers()`를 켜도 기본 제공자가 가짜 시계를 사용합니다.
 
-미니 구현은 timeout 쌍만 제공하고 실행 전 제공자를 정한다는 계약을 둔다. reset은 테스트 정리를 위한 편의다. 테스트는 자신이 만든 타이머를 정리한 뒤 제공자를 돌려놓는다. 임의 시점에 제공자를 바꿔도 기존 타이머가 자동 이전된다고 가정하지 않는다.
+이 장의 실습은 그 주장을 직접 확인합니다. 실제 `timeoutManager`로 타이머를 예약하고 가짜 시간을 전진시키면 콜백이 정확한 경계에서 실행되어야 합니다. 내부 Timer를 가짜 객체로 바꾸는 것이 아니라 공개 타이머 경계와 실제 전역 타이머 교체가 함께 작동하는지 봅니다. 래퍼를 제거한 구현이라면 이 테스트의 의미가 달라집니다.
 
-원본 [systemSetTimeoutZero](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/timeoutManager.ts#L258-L260)는 timeoutManager를 거치지 않고 시스템 setTimeout을 직접 부른다. 따라서 TimeoutProvider를 교체했다고 NotifyManager의 기본 통지 예약까지 바뀐다고 말할 수 없다. 통지 예약을 바꾸려면 NotifyManager.setScheduler라는 별도 진입점을 사용한다.
+제공자를 바꾸는 기능은 큰 수의 긴 타이머를 묶어 관리하거나 플랫폼 기본 타이머의 한계를 다루는 데 사용할 수 있습니다. 하지만 이 파일이 그런 최적화를 기본으로 구현하는 것은 아닙니다. 인터페이스는 setTimeout, clearTimeout, setInterval, clearInterval 네 함수를 요구하고 실제 예약 방식은 제공자에게 맡깁니다. 확장점을 제공하는 것과 확장된 기능이 이미 동작하는 것은 구분해야 합니다.
 
-## EnvironmentManager는 서버 판정 정책이다
+타이머 ID 타입도 환경을 고려합니다. 브라우저의 숫자뿐 아니라 숫자로 변환할 수 있는 객체를 허용합니다. Node 계열의 타이머 핸들과 사용자 정의 제공자를 수용하려는 타입 경계입니다. 호출자는 반환된 핸들을 같은 제공자의 해제 함수에 넘겨야 합니다. 숫자처럼 보인다고 다른 제공자에서 같은 번호가 같은 타이머를 가리키지는 않습니다.
 
-환경 판단을 `typeof window === 'undefined'`라는 상수로만 고정하면 window가 없지만 클라이언트처럼 동작해야 하는 실행 환경에서 기본 정책이 어긋날 수 있다. 기준 버전의 EnvironmentManager는 isServer 함수를 교체할 수 있게 한다.
+## 제공자는 타이머를 만들기 전에 정해야 합니다
 
-원본 `packages/query-core/src/environmentManager.ts` — [교체 가능한 서버 판단](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/environmentManager.ts#L8-L41)
+`setTimeoutProvider`에는 이미 사용한 제공자를 다른 것으로 바꾸면 개발 환경에서 오류 메시지를 남기는 코드가 있습니다. 원본 주석이 설명하는 문제는 오래된 타이머를 새 제공자로 취소할 수 없다는 점입니다. 두 제공자가 같은 번호를 할당하면 전혀 다른 타이머를 취소할 수도 있습니다.
+
+이 경고는 새 제공자로의 전환을 완전히 금지하는 예외가 아니라 위험한 전환을 알려 주는 진단입니다. 호출 후에는 제공자가 바뀝니다. 따라서 앱이 실제로 타이머를 만든 뒤 제공자를 바꾸고 경고만 무시하는 방식은 원래 의도와 맞지 않습니다. 초기화 단계에서 정한 제공자를 지속해서 사용하는 것이 각 핸들의 소유권을 지키는 방법입니다.
+
+이것은 의존성 주입의 수명에 관한 사례이기도 합니다. 함수를 바꿀 수 있게 열어 놓았다고 언제든 바꿔도 같은 의미가 보장되는 것은 아닙니다. 이전 구현이 만든 자원을 새 구현이 해제해야 하는 순간 호환성 문제가 생깁니다. 설정 교체 기능을 설계할 때는 함수 시그니처뿐 아니라 이미 만들어진 자원의 소유자도 확인해야 합니다.
+
+한편 NotifyManager의 기본 0밀리초 예약은 이 제공자를 사용하지 않습니다. 원본은 다음 이벤트 루프로 넘기기 위한 시스템 예약을 별도 함수로 둡니다.
 
 ```ts
-let isServerFn: IsServerValue = () => defaultIsServer
+// =======================
+// 예제 7.9: 다음 틱을 위한 시스템 예약 (packages/query-core/src/timeoutManager.ts 258~260행)
+// =======================
+export function systemSetTimeoutZero(callback: TimeoutCallback): void {
+  setTimeout(callback, 0)
+}
 ```
 
-기본값은 utils의 isServer를 사용하며 window 부재 또는 Deno 존재를 검사한다. 이 판단은 기본 retry 수, gcTime, Observer 타이머 예약 같은 정책에 영향을 준다. 온라인 상태를 검사하는 기능도 아니고, 서버 데이터가 최신인지 검사하는 기능도 아니다.
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/timeoutManager.ts#L258-L260)
 
-미니 EnvironmentManager는 setIsServer와 테스트용 reset을 제공한다. 서버로 지정한 테스트에서는 새 Query의 기본 gcTime이 Infinity인지 확인한다. 여기서 서버 판정은 import 가능 여부와도 구별된다. React 어댑터를 제외한 코어가 DOM에 직접 의존하지 않더라도 환경별 기본 정책은 달라질 수 있다.
+따라서 TimeoutProvider를 바꾸면 모든 알림 스케줄까지 바뀐다고 기대하면 안 됩니다. 긴 수명 타이머를 관리하는 요구와 다음 틱에 알림을 보내는 요구를 분리한 것입니다. 알림 시점을 바꾸려면 NotifyManager의 스케줄러를, staleTime이나 gcTime 예약 구현을 바꾸려면 TimeoutManager의 제공자를 봐야 합니다. 같은 setTimeout이라는 구현을 쓴다고 같은 정책 경계가 되는 것은 아닙니다.
 
-## 관리자별 테스트의 실패 의미
+## 서버 환경 여부는 함수로 다시 물을 수 있습니다
 
-notifyManager 테스트는 중첩 batch 안에서 두 callback을 예약한 뒤 일부러 throw한다. batch 종료 직후에는 callback이 아직 실행되지 않았고, 가짜 시계의 0ms 예약을 처리하면 [1, 2] 순서로 실행된다. batchNotify는 한 번 불려야 한다. 예외가 큐나 depth를 망가뜨리지 않는지 증명한다.
+마지막은 EnvironmentManager입니다. 코어의 여러 파일은 import 시점의 상수 대신 `isServer()` 함수를 호출합니다. 기본 함수는 기존 환경 감지 값을 돌려주지만 다른 판단 함수를 지정할 수 있습니다.
 
-focus 테스트는 이미 데이터가 있지만 stale인 Observer를 구독한다. refetchOnMount를 false로 두어 시작 요청과 focus 요청을 구분한다. Client를 mount하고 false에서 true로 바꾸면 요청이 한 번 시작되어야 한다. 이 조건을 빼면 마운트 요청을 focus 요청으로 착각할 수 있다.
+```ts
+// =======================
+// 예제 7.10: 환경 판단 함수를 통한 조회 (packages/query-core/src/environmentManager.ts 7~14행)
+// =======================
 
-online 테스트는 offline에서 명령형 요청을 시작하고 fetchStatus가 paused인지 확인한다. Client가 mount된 상태에서 online을 true로 바꾸면 정확히 그 대기 작업이 계속된다. 별도 sleep이나 반복 조회 없이 이미 받은 프로미스를 기다린다. provider 테스트는 설정한 schedule과 cancel이 모두 호출되는지 확인해 한쪽만 위임하는 구현을 막는다.
+let isServerFn: IsServerValue = () => defaultIsServer
 
-원본 [NotifyManager 테스트](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/__tests__/notifyManager.test.tsx#L14-L102)도 custom scheduler, 예외 시 flush, batch 함수, batchCalls 인자를 나누어 검사한다. 이들은 작은 구현이라도 경계 계약이 여러 개라는 사실을 보여 준다.
+/**
+ * Returns whether the current runtime should be treated as a server environment.
+ * @returns `true` if the runtime is treated as a server.
+ */
+export const isServer = (): boolean => isServerFn()
+```
 
-## 원본과의 차이
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/environmentManager.ts#L7-L14)
 
-- 미니 Focus/Online Manager는 custom event setup 교체 API를 생략했다.
-- 미니 TimeoutManager는 interval 및 범용 TimerId, 제공자 교체 경고를 구현하지 않는다.
-- 미니 Client의 환경 사건 처리에는 paused mutation 재개가 없다.
-- 미니 EnvironmentManager의 reset은 테스트를 위한 추가 API다. 원본 공개 API와 동일하다고 주장하지 않는다.
+```ts
+// =======================
+// 예제 7.11: 서버 환경 판단의 교체 (packages/query-core/src/environmentManager.ts 32~42행)
+// =======================
+export const environmentManager = {
+  isServer,
+  /**
+   * Overrides the server check globally.
+   * @param isServerValue - A function that returns whether the runtime should be treated as a
+   * server.
+   */
+  setIsServer(isServerValue: IsServerValue): void {
+    isServerFn = isServerValue
+  },
+}
+```
 
-## 정리와 연습 문제
+[원본 보기](https://github.com/TanStack/query/blob/12199722dc3f7443b7bbb575611dce59cfd08534/packages/query-core/src/environmentManager.ts#L32-L42)
 
-Manager는 외부 사건을 내부의 작은 계약으로 바꾸는 경계다. 알림 예약, 앱 가시성, 연결, 타이머 제공자, 서버 판단은 서로 다른 질문이므로 다른 객체로 둔다. Query는 환경 API를 직접 추적하지 않고 사건과 조건만 소비한다.
+기본 감지는 window가 없거나 Deno 전역이 있는 경우를 서버로 봅니다. 하지만 Service Worker처럼 window가 없어도 클라이언트에 가까운 정책을 원하는 환경이 있을 수 있습니다. 이 객체는 그 판단을 교체할 통로를 제공합니다. 특정 플랫폼 이름을 모든 Query 파일에서 계속 늘리는 대신 환경 분류를 한곳에서 조절할 수 있습니다.
 
-1. NotifyManager scheduler를 직접 보유한 callback 배열로 바꾸어 시간 없이 flush 순서를 확인한다. callback을 모으는 제공자와 실제 실행을 분리하면 된다.
-2. 같은 Client를 두 번 mount하고 한 번만 unmount했을 때 focus 사건이 여전히 전달되는지 검사한다. 마지막 unmount 후에는 전달되지 않아야 한다.
-3. FocusManager에 custom setup을 추가한다. 새 setup을 설치하기 전에 이전 cleanup을 호출하고 마지막 구독 해제에서도 정리하는 계약을 테스트한다.
+이 판단은 기본 재시도 횟수, 기본 GC 시간, Observer 타이머 예약에 영향을 줍니다. 서버에서는 기본 재시도를 하지 않고 GC 시간을 무한대로 잡으며 Observer 타이머를 예약하지 않는 경로가 있습니다. 그렇다고 명시적으로 지정한 모든 옵션이 무시된다는 뜻은 아닙니다. 각 호출 지점이 서버 여부를 기본값에 사용하는지, 실행 자체의 조건으로 사용하는지 따로 읽어야 합니다.
+
+이 값은 QueryClient마다 설정되는 옵션이 아니라 모듈에서 공유하는 판단 함수입니다. 테스트에서 바꿨다면 끝날 때 원래 판단으로 돌려놓아야 다음 테스트의 기본값을 바꾸지 않습니다. 사용자 정의 함수가 외부 변수를 읽게 할 수도 있으므로 조회할 때마다 결과가 달라질 수 있습니다. 다만 이미 만들어진 모든 객체와 타이머가 그 변화만으로 즉시 재구성되는 것은 아닙니다. 다음에 판단을 호출하는 경로에서 영향을 받습니다.
+
+## 실습은 전역 경계를 빌렸다가 돌려놓습니다
+
+`labs/03-tanstack-query/07-managers/managers.test.ts`는 실제 공개 Manager를 사용합니다. 알림 테스트는 batch 안에서 상태를 기록하고 예약된 콜백은 아직 실행되지 않았는지 확인한 뒤 가짜 타이머를 진행합니다. 중첩 batch가 콜백을 잃지 않는지, 두 번 예약한 호출이 두 번 전달되는지도 확인합니다. 배치와 중복 제거를 혼동하면 이 단언부터 맞지 않습니다.
+
+포커스와 온라인 테스트는 실제 브라우저의 연결이 바뀌기를 기다리지 않습니다. 먼저 리스너를 등록한 다음 공개 setter로 정확한 변화를 보내고 전달된 값을 확인합니다. 테스트가 끝나면 리스너를 해제하고 포커스는 undefined, 온라인은 true로 돌려놓습니다. 환경 판단 함수도 원래 기본값으로 복원합니다. 이 정리가 없으면 개별 테스트는 통과해도 실행 순서에 따라 다른 결과가 나올 수 있습니다.
+
+Query의 재개까지 확인하는 실습에서는 Client를 mount하여 Manager와 Cache의 연결을 실제로 사용합니다. Manager 콜백만 호출하고 Query의 요청이 재개되었다고 주장하지 않습니다. 외부 신호와 내부 실행이 연결되는 경계를 통과해야, 한쪽만 흉내 낸 테스트가 놓치는 문제를 잡을 수 있습니다. 코어의 작은 객체들을 읽는 이유도 결국 이 연결을 설명하기 위해서입니다.
+
+## 정리하면
+
+- NotifyManager의 batch는 즉시 실행되는 경계이고 실제 지연은 schedule이 담당합니다.
+- 알림을 묶는 것은 동일한 호출을 제거하는 것과 다릅니다.
+- FocusManager와 OnlineManager는 환경 신호를 제공하고 재요청 정책은 Query와 Observer에 남습니다.
+- TimeoutManager는 제공자를 바꾸지만 다음 틱의 기본 알림 예약은 별도 경로입니다.
+- EnvironmentManager는 환경 판단을 교체하며 테스트에서는 공유 설정을 반드시 복원합니다.
+
+제가 이 파일들에서 배운 점은 외부 환경을 하나의 거대한 추상화로 묶지 않아도 된다는 사실입니다. 가시성, 연결, 시간, 서버 여부는 각각 작은 질문이며 바뀌는 이유도 다릅니다. 각 질문에 좁은 계약을 두면 Query는 브라우저의 세부사항 대신 자신이 해야 할 실행 정책에 집중할 수 있습니다.
+
+다음 장에서는 이 타이머 경계 위에 있는 GC를 읽습니다. 시간이 지났다는 사실만으로 데이터를 삭제해도 될까요? Removable은 삭제 시점을 예약하지만 실제 제거 조건은 Query와 Mutation에 남겨 둡니다.

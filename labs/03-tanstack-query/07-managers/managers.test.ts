@@ -1,92 +1,97 @@
+import { QueryClient, QueryObserver, environmentManager, focusManager, isServer, notifyManager, onlineManager, timeoutManager } from '@tanstack/query-core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createNotifyManager } from '../mini/notifyManager'
-import { focusManager } from '../mini/focusManager'
-import { onlineManager } from '../mini/onlineManager'
-import { environmentManager } from '../mini/environmentManager'
-import { timeoutManager } from '../mini/timeoutManager'
-import { QueryClient } from '../mini/queryClient'
-import { QueryObserver } from '../mini/queryObserver'
-import { deferred } from '../01-server-state/fakeFetcher'
+import { deferred } from '../01-server-state/deferred'
 
-beforeEach(() => vi.useFakeTimers())
+beforeEach(() => { vi.useFakeTimers(); onlineManager.setOnline(true); focusManager.setFocused(undefined) })
 afterEach(() => {
-  focusManager.setFocused(undefined); onlineManager.setOnline(true)
-  environmentManager.reset(); timeoutManager.reset()
-  vi.clearAllTimers(); vi.useRealTimers()
+  onlineManager.setOnline(true)
+  focusManager.setFocused(undefined)
+  environmentManager.setIsServer(() => isServer)
+  vi.clearAllTimers()
+  vi.useRealTimers()
 })
 
-it('notifyManager: nested transaction throws -> queued callbacks still flush once', async () => {
-  const manager = createNotifyManager()
-  const order: number[] = []
-  const batch = vi.fn((callback: () => void) => callback())
-  manager.setBatchNotifyFunction(batch)
+it('중첩 batch의 본문은 즉시 실행되고 예약한 같은 콜백도 두 번 전달된다', async () => {
+  const events: string[] = []
+  const notify = () => events.push('notify')
 
-  expect(() => manager.batch(() => {
-    manager.schedule(() => order.push(1))
-    manager.batch(() => manager.schedule(() => order.push(2)))
-    throw new Error('stop')
-  })).toThrow('stop')
-  expect(order).toEqual([])
-  await vi.advanceTimersByTimeAsync(0)
-
-  expect(order).toEqual([1, 2])
-  expect(batch).toHaveBeenCalledTimes(1)
-})
-
-it('focusManager: stale active query receives focus -> one shared refetch', async () => {
-  const client = new QueryClient()
-  const gate = deferred<string>()
-  const fn = vi.fn(() => gate.promise)
-  const observer = new QueryObserver(client, {
-    queryKey: ['x'], initialData: 'old', refetchOnMount: false, queryFn: fn,
+  const result = notifyManager.batch(() => {
+    events.push('body')
+    notifyManager.schedule(notify)
+    notifyManager.batch(() => notifyManager.schedule(notify))
+    return 7
   })
-  const stop = observer.subscribe(() => {})
+
+  expect(result).toBe(7)
+  expect(events).toEqual(['body'])
+  await vi.advanceTimersByTimeAsync(0)
+  expect(events).toEqual(['body', 'notify', 'notify'])
+})
+
+it('batch 본문이 오류를 던져도 예약된 알림은 flush된다', async () => {
+  const listener = vi.fn()
+
+  expect(() => notifyManager.batch(() => {
+    notifyManager.schedule(listener)
+    throw new Error('body failed')
+  })).toThrow('body failed')
+
+  await vi.advanceTimersByTimeAsync(0)
+  expect(listener).toHaveBeenCalledTimes(1)
+})
+
+it('포커스 사건은 Client와 Query를 거쳐 오래된 활성 쿼리를 재요청한다', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } })
+  const started = deferred<void>()
+  const gate = deferred<number>()
+  const queryFn = vi.fn(() => { started.resolve(undefined); return gate.promise })
+  const observer = new QueryObserver(client, { queryKey: ['focus'], initialData: 1, queryFn, refetchOnMount: false })
+  const unsubscribe = observer.subscribe(() => {})
   client.mount()
   focusManager.setFocused(false)
 
   focusManager.setFocused(true)
-  const pending = observer.query.promise
-  gate.resolve('new')
-  await pending
 
-  expect(fn).toHaveBeenCalledTimes(1)
-  expect(observer.getCurrentResult().data).toBe('new')
-  stop(); client.unmount(); client.clear()
+  await started.promise
+  const pending = observer.refetch({ cancelRefetch: false })
+  gate.resolve(2)
+  await pending
+  expect(queryFn).toHaveBeenCalledTimes(1)
+  expect(observer.getCurrentResult().data).toBe(2)
+  unsubscribe(); client.unmount(); client.clear()
 })
 
-it('onlineManager: paused request and mounted client -> reconnect resumes', async () => {
-  onlineManager.setOnline(false)
-  const client = new QueryClient()
-  client.mount()
-  const fn = vi.fn(() => 'online')
-  const pending = client.fetchQuery({ queryKey: ['x'], queryFn: fn })
-  expect(client.queryCache.getAll()[0].state.fetchStatus).toBe('paused')
+it('온라인 setter는 값이 달라진 경우에만 새 상태를 알린다', () => {
+  const values: boolean[] = []
+  const unsubscribe = onlineManager.subscribe((value) => values.push(value))
 
+  onlineManager.setOnline(false)
+  onlineManager.setOnline(false)
   onlineManager.setOnline(true)
 
-  await expect(pending).resolves.toBe('online')
-  expect(fn).toHaveBeenCalledTimes(1)
-  client.unmount(); client.clear()
+  expect(values).toEqual([false, true])
+  unsubscribe()
 })
 
-it('environmentManager: server override -> GC defaults to Infinity', () => {
+it('기본 TimeoutManager는 import 뒤 설치한 가짜 시계를 사용한다', async () => {
+  const listener = vi.fn()
+  const id = timeoutManager.setTimeout(listener, 10)
+
+  await vi.advanceTimersByTimeAsync(9)
+
+  expect(listener).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(listener).toHaveBeenCalledTimes(1)
+  timeoutManager.clearTimeout(id)
+})
+
+it('서버 환경 판정을 바꾸면 새 Query의 기본 GC는 Infinity가 된다', () => {
   environmentManager.setIsServer(() => true)
   const client = new QueryClient()
 
-  const query = client.queryCache.build({ queryKey: ['x'] })
+  const query = client.getQueryCache().build(client, { queryKey: ['server'] })
 
   expect(query.gcTime).toBe(Infinity)
+  expect(vi.getTimerCount()).toBe(0)
   client.clear()
-})
-
-it('timeoutManager: custom provider -> schedule and cancel go through provider', () => {
-  const schedule = vi.fn((callback: () => void, delay: number) => setTimeout(callback, delay))
-  const cancel = vi.fn((id: ReturnType<typeof setTimeout> | undefined) => clearTimeout(id))
-  timeoutManager.setTimeoutProvider({ setTimeout: schedule, clearTimeout: cancel })
-
-  const id = timeoutManager.setTimeout(() => {}, 20)
-  timeoutManager.clearTimeout(id)
-
-  expect(schedule).toHaveBeenCalledTimes(1)
-  expect(cancel).toHaveBeenCalledWith(id)
 })

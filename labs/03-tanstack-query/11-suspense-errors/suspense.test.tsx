@@ -1,90 +1,115 @@
 import { Component, Suspense } from 'react'
 import type { ReactNode } from 'react'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { QueryClient, QueryClientProvider, QueryErrorResetBoundary, QueryObserver, useSuspenseQuery } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { deferred } from '../01-server-state/fakeFetcher'
-import { QueryClient } from '../mini/queryClient'
-import { QueryClientProvider } from '../mini/QueryClientProvider'
-import { QueryErrorResetBoundary, createResetBoundary } from '../mini/QueryErrorResetBoundary'
-import { useSuspenseQuery } from '../mini/useSuspenseQuery'
-import { ensureSuspenseTimers } from '../mini/suspense'
-import { getHasError } from '../mini/errorBoundaryUtils'
+import { deferred } from '../01-server-state/deferred'
 
-class ErrorView extends Component<{ children: ReactNode; onReset: () => void }, { error: boolean }> {
-  state = { error: false }
-  static getDerivedStateFromError() { return { error: true } }
+class ErrorBoundary extends Component<{ children: ReactNode; reset: () => void }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null }
+  static getDerivedStateFromError(error: Error) { return { error } }
   render() {
-    return this.state.error
-      ? <button onClick={() => { this.props.onReset(); this.setState({ error: false }) }}>Retry</button>
-      : this.props.children
+    if (this.state.error) {
+      return <button onClick={() => { this.props.reset(); this.setState({ error: null }) }}>retry</button>
+    }
+    return this.props.children
   }
 }
-beforeEach(() => vi.useFakeTimers())
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.clearAllTimers(); vi.useRealTimers() })
 
-it('useSuspenseQuery: pending promise -> fallback then resolved DOM without duplicate fetch', async () => {
-  const client = new QueryClient()
+let client: QueryClient
+beforeEach(() => {
+  vi.useFakeTimers()
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } } })
+})
+afterEach(() => { cleanup(); client.clear(); vi.restoreAllMocks(); vi.clearAllTimers(); vi.useRealTimers() })
+
+it('Suspense는 데이터 없는 동안 fallback을 표시하고 같은 요청의 완료로 렌더를 재개한다', async () => {
   const gate = deferred<string>()
-  const fn = vi.fn(() => gate.promise)
-  function View() {
-    const result = useSuspenseQuery({ queryKey: ['x'], queryFn: fn, retry: false })
-    return <output>{result.data}</output>
+  const queryFn = vi.fn(() => gate.promise)
+  function Page() {
+    const { data } = useSuspenseQuery({ queryKey: ['suspense'], queryFn })
+    return <output>{data}</output>
   }
-  const view = render(<QueryClientProvider client={client}>
-    <Suspense fallback="Loading"><View /></Suspense>
-  </QueryClientProvider>)
-  expect(view.getByText('Loading')).toBeTruthy()
+  const view = render(<QueryClientProvider client={client}><Suspense fallback="waiting"><Page /></Suspense></QueryClientProvider>)
+  expect(view.container.textContent).toBe('waiting')
+
+  await act(async () => { gate.resolve('ready'); await gate.promise; await vi.advanceTimersByTimeAsync(0) })
+
+  expect(view.container.textContent).toBe('ready')
+  expect(queryFn).toHaveBeenCalledTimes(1)
+})
+
+it('Query reset과 오류 UI reset을 함께 실행하면 실패한 Suspense 요청을 다시 시도한다', async () => {
+  const expectedConsole = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const gate = deferred<string>()
+  const queryFn = vi.fn<() => Promise<string>>().mockImplementationOnce(() => gate.promise).mockResolvedValue('ready')
+  function Page() {
+    const { data } = useSuspenseQuery({ queryKey: ['retry-suspense'], queryFn })
+    return <output>{data}</output>
+  }
+  const view = render(<QueryClientProvider client={client}><QueryErrorResetBoundary>{({ reset }) => <ErrorBoundary reset={reset}><Suspense fallback="waiting"><Page /></Suspense></ErrorBoundary>}</QueryErrorResetBoundary></QueryClientProvider>)
+  await act(async () => { gate.reject(new Error('expected')); await gate.promise.catch(() => {}); await vi.advanceTimersByTimeAsync(0) })
+  expect(view.getByRole('button', { name: 'retry' })).toBeTruthy()
+  expect(queryFn).toHaveBeenCalledTimes(1)
+  expect(expectedConsole).toHaveBeenCalled()
+
+  fireEvent.click(view.getByRole('button', { name: 'retry' }))
+  await act(() => vi.advanceTimersByTimeAsync(0))
+
+  expect(view.container.textContent).toBe('ready')
+  expect(queryFn).toHaveBeenCalledTimes(2)
+  expectedConsole.mockRestore()
+})
+
+it('데이터 있는 백그라운드 실패는 Suspense fallback 대신 기존 데이터와 오류 결과를 유지한다', async () => {
+  client.setQueryData(['background'], 'old')
+  const error = new Error('background')
+  const queryFn = () => Promise.reject(error)
+  function Page() {
+    const { data, isError } = useSuspenseQuery({ queryKey: ['background'], queryFn })
+    return <output>{data + '/' + isError}</output>
+  }
+  const view = render(<QueryClientProvider client={client}><Suspense fallback="waiting"><Page /></Suspense></QueryClientProvider>)
 
   await act(async () => {
-    gate.resolve('Ready')
-    await client.queryCache.getAll()[0].promise
+    await expect(client.refetchQueries({ queryKey: ['background'] }, { throwOnError: true })).rejects.toBe(error)
     await vi.advanceTimersByTimeAsync(0)
   })
 
-  expect(view.getByText('Ready')).toBeTruthy()
-  expect(fn).toHaveBeenCalledTimes(1)
-  view.unmount(); client.clear()
+  expect(view.container.textContent).toBe('old/true')
 })
 
-it('QueryErrorResetBoundary: rejected query then reset -> explicit retry succeeds', async () => {
-  vi.spyOn(console, 'error').mockImplementation(() => {})
-  const client = new QueryClient()
-  const first = deferred<string>()
-  const next = deferred<string>()
-  const fn = vi.fn().mockImplementationOnce(() => first.promise).mockImplementation(() => next.promise)
-  function View() {
-    return <output>{useSuspenseQuery<string>({ queryKey: ['x'], queryFn: fn, retry: false }).data}</output>
+it('짧은 Suspense 시간 옵션도 빠른 재마운트에서는 요청과 GC를 반복하지 않는다', async () => {
+  const gate = deferred<string>()
+  const queryFn = vi.fn(() => gate.promise)
+  function Page() {
+    const { data } = useSuspenseQuery({ queryKey: ['timers'], queryFn, staleTime: 0, gcTime: 0 })
+    return <output>{data}</output>
   }
-  const view = render(<QueryClientProvider client={client}>
-    <QueryErrorResetBoundary>{({ reset }) =>
-      <ErrorView onReset={reset}><Suspense fallback="Loading"><View /></Suspense></ErrorView>
-    }</QueryErrorResetBoundary>
-  </QueryClientProvider>)
-  const firstRun = client.queryCache.getAll()[0].promise?.catch(() => {})
+  const tree = <QueryClientProvider client={client}><Suspense fallback="waiting"><Page /></Suspense></QueryClientProvider>
+  const first = render(tree)
+  await act(async () => { gate.resolve('ready'); await gate.promise; await vi.advanceTimersByTimeAsync(0) })
+  first.unmount()
 
-  await act(async () => { first.reject(new Error('failed')); await firstRun; await vi.advanceTimersByTimeAsync(0) })
-  expect(view.getByRole('button', { name: 'Retry' })).toBeTruthy()
-  fireEvent.click(view.getByRole('button', { name: 'Retry' }))
-  await act(async () => {
-    next.resolve('Recovered')
-    await client.queryCache.getAll()[0].promise
-    await vi.advanceTimersByTimeAsync(0)
-  })
+  await vi.advanceTimersByTimeAsync(500)
+  const second = render(tree)
 
-  expect(view.getByText('Recovered')).toBeTruthy()
-  expect(fn).toHaveBeenCalledTimes(2)
-  view.unmount(); client.clear()
+  expect(second.container.textContent).toBe('ready')
+  expect(queryFn).toHaveBeenCalledTimes(1)
+  expect(client.getQueryCache().find({ queryKey: ['timers'] })?.gcTime).toBe(1000)
 })
 
-it('suspense policy: data exists with background error -> no boundary throw', () => {
-  const boundary = createResetBoundary()
-  const result = {
-    data: 1, error: new Error('background'), status: 'error' as const,
-    fetchStatus: 'idle' as const, isPending: false, isFetching: false, isStale: true,
-  }
+it('fetchOptimistic은 요청이 끝나기 전에 캐시에 데이터가 생겨도 완료할 수 있다', async () => {
+  const gate = deferred<number>()
+  const observer = new QueryObserver(client, { queryKey: ['early'], queryFn: () => gate.promise })
+  const pending = observer.fetchOptimistic(observer.options)
 
-  expect(getHasError(result, boundary)).toBe(false)
-  expect(ensureSuspenseTimers({ queryKey: ['x'], staleTime: 10, gcTime: 10 }))
-    .toMatchObject({ staleTime: 1000, gcTime: 1000 })
-  expect(ensureSuspenseTimers({ queryKey: ['x'], staleTime: 'static' }).staleTime).toBe('static')
+  client.setQueryData(['early'], 7)
+
+  expect((await pending).data).toBe(7)
+  expect(client.getQueryState(['early'])?.fetchStatus).toBe('fetching')
+  const fetching = client.getQueryCache().find({ queryKey: ['early'] })?.promise
+  gate.resolve(8)
+  await fetching
+  observer.destroy()
 })

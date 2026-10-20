@@ -1,112 +1,100 @@
-import { QueryClient as RealClient } from '@tanstack/query-core'
+import { CancelledError, QueryClient, focusManager, onlineManager } from '@tanstack/query-core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createFakeFetcher, deferred } from '../01-server-state/fakeFetcher'
-import { QueryClient } from '../mini/queryClient'
-import { CancelledError, createRetryer, defaultRetryDelay } from '../mini/retryer'
-import { onlineManager } from '../mini/onlineManager'
+import { deferred } from '../01-server-state/deferred'
 
-beforeEach(() => vi.useFakeTimers())
-afterEach(() => { onlineManager.setOnline(true); vi.clearAllTimers(); vi.useRealTimers() })
+let client: QueryClient
+beforeEach(() => {
+  vi.useFakeTimers()
+  onlineManager.setOnline(true)
+  focusManager.setFocused(true)
+  client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } })
+  client.mount()
+})
+afterEach(() => {
+  client.unmount()
+  client.clear()
+  onlineManager.setOnline(true)
+  focusManager.setFocused(undefined)
+  vi.clearAllTimers()
+  vi.useRealTimers()
+})
 
-it('Query.fetch: concurrent calls -> same mini promise and one fetcher invocation', async () => {
-  const client = new QueryClient()
+it('동시 fetch 호출은 프로미스 포장과 무관하게 요청 함수 한 번을 공유한다', async () => {
   const gate = deferred<number>()
   const queryFn = vi.fn(() => gate.promise)
-  const query = client.queryCache.build({ queryKey: ['x'], queryFn })
+  const query = client.getQueryCache().build(client, { queryKey: ['same'], queryFn })
 
   const first = query.fetch()
   const second = query.fetch()
-  gate.resolve(7)
 
-  expect(first).toBe(second)
-  expect(await Promise.all([first, second])).toEqual([7, 7])
   expect(queryFn).toHaveBeenCalledTimes(1)
-  client.clear()
+  gate.resolve(7)
+  expect(await Promise.all([first, second])).toEqual([7, 7])
+  expect(query.promise).toBeUndefined()
 })
 
-it('deduplication: mini and installed core -> one shared operation per key', async () => {
-  const mini = new QueryClient()
-  const real = new RealClient()
-  const gateA = deferred<string>()
-  const gateB = deferred<string>()
-  const fnA = vi.fn(() => gateA.promise)
-  const fnB = vi.fn(() => gateB.promise)
-
-  const miniCalls = [mini.fetchQuery({ queryKey: ['x'], queryFn: fnA }), mini.fetchQuery({ queryKey: ['x'], queryFn: fnA })]
-  const realCalls = [real.fetchQuery({ queryKey: ['x'], queryFn: fnB }), real.fetchQuery({ queryKey: ['x'], queryFn: fnB })]
-  gateA.resolve('same')
-  gateB.resolve('same')
-
-  expect(await Promise.all(miniCalls)).toEqual(await Promise.all(realCalls))
-  expect(fnA.mock.calls.length).toBe(fnB.mock.calls.length)
-  expect(fnA).toHaveBeenCalledTimes(1)
-  mini.clear()
-  real.clear()
-})
-
-it('retryer: two failures -> 1000ms then 2000ms delay before success', async () => {
-  const fn = vi.fn<() => Promise<string>>()
-    .mockRejectedValueOnce(new Error('one'))
-    .mockRejectedValueOnce(new Error('two'))
+it('retry가 2이면 최초 실패 뒤 1초와 2초를 기다려 두 번 더 시도한다', async () => {
+  const queryFn = vi.fn<() => Promise<string>>()
+    .mockRejectedValueOnce(new Error('first'))
+    .mockRejectedValueOnce(new Error('second'))
     .mockResolvedValue('done')
-  const retryer = createRetryer({ fn, retry: 2 })
-  const result = retryer.start()
+
+  const pending = client.fetchQuery({ queryKey: ['retry'], queryFn, retry: 2 })
 
   await vi.advanceTimersByTimeAsync(999)
-  expect(fn).toHaveBeenCalledTimes(1)
+  expect(queryFn).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(1)
-  expect(fn).toHaveBeenCalledTimes(2)
+  expect(queryFn).toHaveBeenCalledTimes(2)
   await vi.advanceTimersByTimeAsync(1999)
-  expect(fn).toHaveBeenCalledTimes(2)
+  expect(queryFn).toHaveBeenCalledTimes(2)
   await vi.advanceTimersByTimeAsync(1)
-
-  await expect(result).resolves.toBe('done')
-  expect([0, 1, 2, 5, 10].map(defaultRetryDelay)).toEqual([1000, 2000, 4000, 30000, 30000])
+  await expect(pending).resolves.toBe('done')
+  expect(queryFn).toHaveBeenCalledTimes(3)
 })
 
-it('Query.cancel: fetcher consumes signal -> abort and prior state restored', async () => {
-  const client = new QueryClient()
-  const fake = createFakeFetcher<string>()
-  const query = client.queryCache.build({
-    queryKey: ['x'], initialData: 'old',
-    queryFn: ({ signal }) => fake.fetcher('x', signal),
+it('기존 데이터가 있는 fetch를 복원 취소하면 신호는 중단되고 이전 데이터로 완료된다', async () => {
+  const gate = deferred<number>()
+  let signal: AbortSignal | undefined
+  client.setQueryData(['cancel'], 1)
+  const pending = client.fetchQuery({
+    queryKey: ['cancel'],
+    queryFn: (context) => { signal = context.signal; return gate.promise },
   })
-  const pending = query.fetch()
+
+  await client.cancelQueries({ queryKey: ['cancel'] })
+
+  expect(signal?.aborted).toBe(true)
+  await expect(pending).resolves.toBe(1)
+  expect(client.getQueryState(['cancel'])).toMatchObject({ data: 1, status: 'success', fetchStatus: 'idle' })
+  gate.resolve(2)
+  await gate.promise
+  expect(client.getQueryData(['cancel'])).toBe(1)
+})
+
+it('데이터 없는 최초 fetch를 취소하면 CancelledError로 거부된다', async () => {
+  const gate = deferred<number>()
+  const pending = client.fetchQuery({ queryKey: ['initial'], queryFn: () => gate.promise })
   const rejected = expect(pending).rejects.toBeInstanceOf(CancelledError)
 
-  await query.cancel()
-  await rejected
+  await client.cancelQueries({ queryKey: ['initial'] })
 
-  expect(fake.requests[0].signal?.aborted).toBe(true)
-  expect(query.state).toMatchObject({ data: 'old', status: 'success', fetchStatus: 'idle' })
-  client.clear()
+  await rejected
+  expect(client.getQueryState(['initial'])).toMatchObject({ status: 'pending', fetchStatus: 'idle' })
+  gate.resolve(1)
 })
 
-it('retryer: offline at start -> no request until explicit continuation', async () => {
+it('오프라인의 요청은 paused로 기다리고 연결 사건 뒤 실행된다', async () => {
   onlineManager.setOnline(false)
-  const fn = vi.fn(() => 'ready')
-  const paused = vi.fn()
-  const retryer = createRetryer({ fn, onPause: paused })
+  const gate = deferred<number>()
+  const started = deferred<void>()
+  const queryFn = vi.fn(() => { started.resolve(undefined); return gate.promise })
+  const pending = client.fetchQuery({ queryKey: ['online'], queryFn })
+  expect(client.getQueryState(['online'])?.fetchStatus).toBe('paused')
+  expect(queryFn).not.toHaveBeenCalled()
 
-  const promise = retryer.start()
-  expect(fn).not.toHaveBeenCalled()
-  expect(paused).toHaveBeenCalledTimes(1)
   onlineManager.setOnline(true)
-  retryer.continue()
 
-  await expect(promise).resolves.toBe('ready')
-})
-
-it('retryer: cancelled during backoff -> no later attempt', async () => {
-  const fn = vi.fn(() => Promise.reject(new Error('fail')))
-  const retryer = createRetryer({ fn, retry: true })
-  const promise = retryer.start()
-  const rejected = expect(promise).rejects.toBeInstanceOf(CancelledError)
-
-  await vi.advanceTimersByTimeAsync(0)
-  retryer.cancel()
-  await vi.advanceTimersByTimeAsync(30_000)
-  await rejected
-
-  expect(fn).toHaveBeenCalledTimes(1)
+  await started.promise
+  gate.resolve(3)
+  await expect(pending).resolves.toBe(3)
 })

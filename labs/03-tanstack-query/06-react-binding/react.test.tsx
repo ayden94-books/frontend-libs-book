@@ -1,91 +1,84 @@
+import { useRef } from 'react'
 import { act, cleanup, render } from '@testing-library/react'
+import { IsRestoringProvider, QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { deferred } from '../01-server-state/fakeFetcher'
-import { QueryClient } from '../mini/queryClient'
-import { QueryClientProvider } from '../mini/QueryClientProvider'
-import { IsRestoringProvider } from '../mini/IsRestoringProvider'
-import { useBaseQuery } from '../mini/useBaseQuery'
+import { deferred } from '../01-server-state/deferred'
 
-beforeEach(() => vi.useFakeTimers())
-afterEach(() => { cleanup(); vi.clearAllTimers(); vi.useRealTimers() })
+let client: QueryClient
+beforeEach(() => {
+  vi.useFakeTimers()
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } } })
+})
+afterEach(() => { cleanup(); client.clear(); vi.clearAllTimers(); vi.useRealTimers() })
 
-it('useBaseQuery: two components share one key -> one request and both DOM nodes update', async () => {
-  const client = new QueryClient()
+it('같은 Client의 두 컴포넌트는 한 요청을 공유하고 두 화면을 갱신한다', async () => {
   const gate = deferred<string>()
-  const fn = vi.fn(() => gate.promise)
-  function View() {
-    const result = useBaseQuery({ queryKey: ['x'], queryFn: fn, staleTime: Infinity })
-    return <output>{result.data ?? result.fetchStatus}</output>
+  const queryFn = vi.fn(() => gate.promise)
+  function Page({ id }: { id: string }) {
+    const { data } = useQuery({ queryKey: ['shared'], queryFn })
+    return <output data-testid={id}>{data ?? 'pending'}</output>
   }
-  const view = render(<QueryClientProvider client={client}><View /><View /></QueryClientProvider>)
-  expect(view.getAllByText('fetching')).toHaveLength(2)
+  const view = render(<QueryClientProvider client={client}><Page id="a" /><Page id="b" /></QueryClientProvider>)
+  expect(queryFn).toHaveBeenCalledTimes(1)
 
-  await act(async () => {
-    gate.resolve('ready')
-    await client.queryCache.getAll()[0].promise
-    await vi.advanceTimersByTimeAsync(0)
-  })
+  await act(async () => { gate.resolve('ready'); await gate.promise; await vi.advanceTimersByTimeAsync(0) })
 
-  expect(view.getAllByText('ready')).toHaveLength(2)
-  expect(fn).toHaveBeenCalledTimes(1)
-  view.unmount(); client.clear()
+  expect(view.getByTestId('a').textContent).toBe('ready')
+  expect(view.getByTestId('b').textContent).toBe('ready')
+  await act(async () => { client.setQueryData(['shared'], 'changed'); await vi.advanceTimersByTimeAsync(0) })
+  expect(view.getByTestId('a').textContent).toBe('changed')
 })
 
-it('IsRestoringProvider: restoration active -> defer subscription and fetch until released', async () => {
-  const client = new QueryClient()
+it('복원 중에는 pending과 idle로 남고 복원이 끝나면 구독과 요청을 시작한다', async () => {
   const gate = deferred<string>()
-  const fn = vi.fn(() => gate.promise)
-  function View() {
-    const result = useBaseQuery({ queryKey: ['x'], queryFn: fn })
-    return <output>{result.data ?? result.fetchStatus}</output>
+  const queryFn = vi.fn(() => gate.promise)
+  function Page() {
+    const result = useQuery({ queryKey: ['restore'], queryFn })
+    return <output>{result.data ?? result.status + '/' + result.fetchStatus}</output>
   }
-  const tree = (restoring: boolean) => (
-    <QueryClientProvider client={client}>
-      <IsRestoringProvider value={restoring}><View /></IsRestoringProvider>
-    </QueryClientProvider>
-  )
+  const tree = (restoring: boolean) => <QueryClientProvider client={client}><IsRestoringProvider value={restoring}><Page /></IsRestoringProvider></QueryClientProvider>
   const view = render(tree(true))
-  expect(view.getByText('idle')).toBeTruthy()
-  expect(fn).not.toHaveBeenCalled()
+  expect(view.container.textContent).toBe('pending/idle')
+  expect(queryFn).not.toHaveBeenCalled()
 
   view.rerender(tree(false))
-  await act(async () => {
-    gate.resolve('restored')
-    await client.queryCache.getAll()[0].promise
-    await vi.advanceTimersByTimeAsync(0)
-  })
 
-  expect(view.getByText('restored')).toBeTruthy()
-  expect(fn).toHaveBeenCalledTimes(1)
-  view.unmount(); client.clear()
+  expect(queryFn).toHaveBeenCalledTimes(1)
+  await act(async () => { gate.resolve('restored'); await gate.promise; await vi.advanceTimersByTimeAsync(0) })
+  expect(view.container.textContent).toBe('restored')
 })
 
-it('useBaseQuery: key changes during fetch -> late old response cannot replace new key', async () => {
-  const client = new QueryClient()
+it('키가 바뀐 뒤 늦게 도착한 이전 응답은 현재 화면을 덮지 않는다', async () => {
   const old = deferred<string>()
-  const next = deferred<string>()
-  function View({ id }: { id: string }) {
-    const result = useBaseQuery({
-      queryKey: ['item', id], queryFn: () => id === 'a' ? old.promise : next.promise,
-      staleTime: Infinity,
-    })
-    return <output>{result.data ?? 'pending'}</output>
+  const current = deferred<string>()
+  function Page({ id }: { id: number }) {
+    const { data } = useQuery({ queryKey: ['item', id], queryFn: () => id === 1 ? old.promise : current.promise })
+    return <output>{data ?? 'pending'}</output>
   }
-  const tree = (id: string) => <QueryClientProvider client={client}><View id={id} /></QueryClientProvider>
-  const view = render(tree('a'))
-  const oldRun = client.queryCache.getAll()[0].promise
-  view.rerender(tree('b'))
-  const nextRun = client.queryCache.getAll()[1].promise
+  const tree = (id: number) => <QueryClientProvider client={client}><Page id={id} /></QueryClientProvider>
+  const view = render(tree(1))
+  view.rerender(tree(2))
 
-  await act(async () => {
-    next.resolve('new')
-    await nextRun
-    old.resolve('old')
-    await oldRun
-    await vi.advanceTimersByTimeAsync(0)
-  })
+  await act(async () => { current.resolve('second'); await current.promise; await vi.advanceTimersByTimeAsync(0) })
+  await act(async () => { old.resolve('first'); await old.promise; await vi.advanceTimersByTimeAsync(0) })
 
-  expect(view.getByText('new')).toBeTruthy()
-  expect(client.getQueryData(['item', 'a'])).toBe('old')
-  view.unmount(); client.clear()
+  expect(view.container.textContent).toBe('second')
+  expect(client.getQueryData(['item', 1])).toBe('first')
+})
+
+it('Observer 생성과 구독 사이의 캐시 갱신도 화면에 반영한다', async () => {
+  function Page() {
+    const { data } = useQuery({ queryKey: ['gap'], enabled: false, queryFn: () => 0 })
+    const wrote = useRef(false)
+    if (!wrote.current) {
+      wrote.current = true
+      client.setQueryData(['gap'], 1)
+    }
+    return <output>{data ?? 'empty'}</output>
+  }
+
+  const view = render(<QueryClientProvider client={client}><Page /></QueryClientProvider>)
+  await act(() => vi.advanceTimersByTimeAsync(0))
+
+  expect(view.container.textContent).toBe('1')
 })
