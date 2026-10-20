@@ -74,6 +74,7 @@ npm run check:links  # 본문 링크가 기준 커밋과 실제 파일을 가리
   - [10장. 페이지는 여럿인데 Query는 하나입니다](book/03-tanstack-query/10-infinite.md)
   - [11장. 아직 돌려줄 데이터가 없으면 무엇을 던질까요](book/03-tanstack-query/11-suspense-errors.md)
   - [12장. 데이터는 옮겨도 진행 중인 요청까지 복사하지는 않습니다](book/03-tanstack-query/12-hydration.md)
+- [5장. 다이얼로그 하나에 스토어 하나](book/04-base-ui/05-store.md)
 - [5부. 클래스 이름 뒤에 있는 컴파일러](book/05-tailwindcss/00-overview.md)
   - [1장. CSS를 준비하는 시간과 클래스를 받는 시간](book/05-tailwindcss/01-utility-css-and-v4.md)
   - [2장. 세미콜론을 만나도 멈추지 않는 파서](book/05-tailwindcss/02-css-parser-ast.md)
