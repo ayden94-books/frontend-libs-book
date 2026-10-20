@@ -5,7 +5,7 @@
 저장소 루트에서 실행합니다.
 
 ```sh
-npx vitest run labs/04-tailwindcss
+npx vitest run labs/05-tailwindcss
 npx tsc --noEmit -p tsconfig.json
 npm run check:links
 npm run check:book

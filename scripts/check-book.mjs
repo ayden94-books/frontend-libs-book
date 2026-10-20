@@ -9,21 +9,23 @@ const plan = {
   '01-zustand': ['00-overview', '01-global-state', '02-vanilla-store', '03-react-binding', '04-selectors', '05-global-state-pitfalls', '06-middleware-principle', '07-reading-middlewares', '08-middleware-types', '09-persist', '10-hydration-and-ssr'],
   '02-react-hook-form': ['00-overview', '01-why-forms-are-hard', '02-form-core', '03-nested-paths', '04-register-uncontrolled', '05-defaults-dirty-reset', '06-builtin-validation', '07-validation-timing', '08-resolver', '09-nested-state-and-errors', '10-path-types', '11-proxy-form-state', '12-watch', '13-controlled-components', '14-field-array'],
   '03-tanstack-query': ['00-overview', '01-server-state', '02-subscribable', '03-query-and-cache', '04-dedup-retry', '05-query-observer', '06-react-binding', '07-managers', '08-gc', '09-mutation-invalidation', '10-infinite', '11-suspense-errors', '12-hydration'],
-  '04-tailwindcss': ['00-overview', '01-utility-css-and-v4', '02-css-parser-ast', '03-scanning-candidates', '04-parsing-candidates', '05-theme', '06-utilities', '07-variants', '08-compile-output', '09-directives'],
+  '05-tailwindcss': ['00-overview', '01-utility-css-and-v4', '02-css-parser-ast', '03-scanning-candidates', '04-parsing-candidates', '05-theme', '06-utilities', '07-variants', '08-compile-output', '09-directives'],
   '99-closing': ['00-closing'],
 }
 const versionBox = {
   '01-zustand': 'Zustand 5.0.15',
   '02-react-hook-form': 'React Hook Form 7.90.0',
   '03-tanstack-query': 'TanStack Query 5.104.4',
-  '04-tailwindcss': 'Tailwind CSS 4.3.3',
+  '05-tailwindcss': 'Tailwind CSS 4.3.3',
+  '04-base-ui': 'Base UI 1.9.0',
 }
 // 예제 캡션의 원본 경로(src/...)를 어느 sources/ 아래에서 찾을지 부별로 정한다.
 const sourceDirs = {
   '01-zustand': 'zustand',
   '02-react-hook-form': 'react-hook-form',
   '03-tanstack-query': 'tanstack-query',
-  '04-tailwindcss': 'tailwindcss',
+  '05-tailwindcss': 'tailwindcss',
+  '04-base-ui': 'base-ui',
 }
 const errors = []
 let chapters = 0
@@ -59,7 +61,7 @@ for (const [part, names] of Object.entries(plan)) {
         if (close > 0) {
           const caption = body.slice(1, close).map((text) => text.trim().replace(/^\/\/\s*/, ''))
           const lab = caption.find((text) => /^labs\//.test(text))
-          const src = caption.map((text) => text.match(/\((?:(zustand|react-hook-form|tanstack-query|tailwindcss) )?((?:src|packages|crates|tests)\/\S+) (\d+)~(\d+)행\)/)).find(Boolean)
+          const src = caption.map((text) => text.match(/\((?:(zustand|react-hook-form|tanstack-query|tailwindcss|base-ui) )?((?:src|packages|crates|tests)\/\S+) (\d+)~(\d+)행\)/)).find(Boolean)
           if (lab) target = lab
           else if (src) {
             // 여러 라이브러리를 인용하는 0부와 맺으며는 캡션에 라이브러리 이름을 적는다: (zustand src/vanilla.ts 9~14행)

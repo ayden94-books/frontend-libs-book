@@ -4,3 +4,4 @@ zustand	pmndrs/zustand	v5.0.15	2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4
 react-hook-form	react-hook-form/react-hook-form	v7.90.0	8ac7cc0bcc1f50f887230d50b1929d977b4d3fb4
 tanstack-query	TanStack/query	@tanstack/react-query@5.104.4	12199722dc3f7443b7bbb575611dce59cfd08534
 tailwindcss	tailwindlabs/tailwindcss	v4.3.3	c2b24dd15fed1c59dd521bd86082f520c9f5ad0d
+base-ui	mui/base-ui	v1.9.0	ad7ecda5296b0295b41a51ecb01fce6204acd099

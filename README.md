@@ -2,7 +2,7 @@
 
 실제 소스 코드로 배우는 설계와 구현.
 
-이 책은 Zustand, React Hook Form, TanStack Query, Tailwind CSS의 특정 버전 소스를 따라 읽으며 핵심 동작을 직접 구현하고, 그 설계가 왜 필요한지 확인한다. 각 장에는 본문과 함께 테스트로 동작을 확인하는 실습 코드가 있다.
+이 책은 Zustand, React Hook Form, TanStack Query, Base UI, Tailwind CSS의 특정 버전 소스를 따라 읽으며, 그 코드가 왜 그렇게 생겼고 무엇을 배울 수 있는지 살펴본다. 각 장의 주장은 실제 패키지를 실행하는 테스트로 확인한다.
 
 ## 기준 버전
 
@@ -13,7 +13,8 @@
 | 1부 | Zustand 5.0.15 | `v5.0.15` | `2115efb` |
 | 2부 | React Hook Form 7.90.0 | `v7.90.0` | `8ac7cc0` |
 | 3부 | TanStack Query 5.104.4 | `@tanstack/react-query@5.104.4` | `1219972` |
-| 4부 | Tailwind CSS 4.3.3 | `v4.3.3` | `c2b24dd` |
+| 4부 | Base UI 1.9.0 | `v1.9.0` | `ad7ecda` |
+| 5부 | Tailwind CSS 4.3.3 | `v4.3.3` | `c2b24dd` |
 
 ## 시작하기
 
@@ -73,14 +74,14 @@ npm run check:links  # 본문 링크가 기준 커밋과 실제 파일을 가리
   - [10장. 페이지는 여럿인데 Query는 하나입니다](book/03-tanstack-query/10-infinite.md)
   - [11장. 아직 돌려줄 데이터가 없으면 무엇을 던질까요](book/03-tanstack-query/11-suspense-errors.md)
   - [12장. 데이터는 옮겨도 진행 중인 요청까지 복사하지는 않습니다](book/03-tanstack-query/12-hydration.md)
-- [4부. 클래스 이름 뒤에 있는 컴파일러](book/04-tailwindcss/00-overview.md)
-  - [1장. CSS를 준비하는 시간과 클래스를 받는 시간](book/04-tailwindcss/01-utility-css-and-v4.md)
-  - [2장. 세미콜론을 만나도 멈추지 않는 파서](book/04-tailwindcss/02-css-parser-ast.md)
-  - [3장. 클래스가 아닌 단어까지 찾는 스캐너](book/04-tailwindcss/03-scanning-candidates.md)
-  - [4장. 콜론 세 개를 같은 콜론으로 읽지 않기](book/04-tailwindcss/04-parsing-candidates.md)
-  - [5장. 테마는 값뿐 아니라 값을 쓰는 방법을 저장합니다](book/04-tailwindcss/05-theme.md)
-  - [6장. flex는 사전이고 p-4는 함수입니다](book/04-tailwindcss/06-utilities.md)
-  - [7장. hover는 이름 앞에 붙는 장식이 아닙니다](book/04-tailwindcss/07-variants.md)
-  - [8장. 먼저 발견한 클래스가 먼저 출력되지는 않습니다](book/04-tailwindcss/08-compile-output.md)
-  - [9장. 지시문은 같은 컴파일러를 다른 의도로 부릅니다](book/04-tailwindcss/09-directives.md)
+- [5부. 클래스 이름 뒤에 있는 컴파일러](book/05-tailwindcss/00-overview.md)
+  - [1장. CSS를 준비하는 시간과 클래스를 받는 시간](book/05-tailwindcss/01-utility-css-and-v4.md)
+  - [2장. 세미콜론을 만나도 멈추지 않는 파서](book/05-tailwindcss/02-css-parser-ast.md)
+  - [3장. 클래스가 아닌 단어까지 찾는 스캐너](book/05-tailwindcss/03-scanning-candidates.md)
+  - [4장. 콜론 세 개를 같은 콜론으로 읽지 않기](book/05-tailwindcss/04-parsing-candidates.md)
+  - [5장. 테마는 값뿐 아니라 값을 쓰는 방법을 저장합니다](book/05-tailwindcss/05-theme.md)
+  - [6장. flex는 사전이고 p-4는 함수입니다](book/05-tailwindcss/06-utilities.md)
+  - [7장. hover는 이름 앞에 붙는 장식이 아닙니다](book/05-tailwindcss/07-variants.md)
+  - [8장. 먼저 발견한 클래스가 먼저 출력되지는 않습니다](book/05-tailwindcss/08-compile-output.md)
+  - [9장. 지시문은 같은 컴파일러를 다른 의도로 부릅니다](book/05-tailwindcss/09-directives.md)
 - [맺으며. 다음 라이브러리의 첫 파일](book/99-closing/00-closing.md)
