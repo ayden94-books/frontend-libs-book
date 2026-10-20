@@ -8,7 +8,8 @@
     "sources": "bash scripts/fetch-sources.sh",
     "check:links": "node scripts/check-links.mjs",
     "toc": "node scripts/build-toc.mjs",
-    "check:book": "node scripts/check-book.mjs"
+    "check:book": "node scripts/check-book.mjs",
+    "check:style": "node scripts/check-style.mjs"
   },
   "devDependencies": {
     "@testing-library/dom": "10.4.2",
