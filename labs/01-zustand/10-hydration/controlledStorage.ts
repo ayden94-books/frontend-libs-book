@@ -13,6 +13,7 @@ export function deferred<T>() {
 export function createControlledStorage() {
   const reads: Array<ReturnType<typeof deferred<string | null>>> = []
   const writes: Array<[string, string]> = []
+  const removals: string[] = []
   const storage: StateStorage = {
     getItem: () => {
       const read = deferred<string | null>()
@@ -20,7 +21,7 @@ export function createControlledStorage() {
       return read.promise
     },
     setItem: (name, value) => { writes.push([name, value]) },
-    removeItem: () => {},
+    removeItem: (name) => { removals.push(name) },
   }
-  return { storage, reads, writes }
+  return { storage, reads, writes, removals }
 }

@@ -1,12 +1,6 @@
-import { combine, devtools, redux, subscribeWithSelector } from 'zustand/middleware'
+import { devtools, redux, subscribeWithSelector } from 'zustand/middleware'
 import { immer } from 'zustand/middleware/immer'
 import { createStore } from 'zustand/vanilla'
-
-export function createCombinedCounter() {
-  return createStore(combine({ count: 0 }, (set) => ({
-    increment: () => set((state) => ({ count: state.count + 1 })),
-  })))
-}
 
 export type CounterAction = { type: 'add'; amount: number } | { type: 'reset' }
 

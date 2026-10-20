@@ -1,103 +1,225 @@
-# 4장. selector와 리렌더
+# 4장. 같은 값을 골랐는데 왜 계속 바뀔까요
 
-## 이 장의 질문
+저는 셀렉터를 처음 사용할 때 반환값의 모양을 보기 좋게 정리하는 데만 관심이 있었습니다. 숫자 두 개가 필요하면 객체 하나로 묶어 돌려주면 된다고 생각했습니다. 그런데 Zustand 5의 기본 `create`에서는 이 평범한 정리가 반복 갱신으로 이어질 수 있습니다. 스토어를 한 번도 바꾸지 않았는데도 화면이 계속 새 값을 읽었다고 판단하는 것입니다. 값은 같은데 무엇이 달라졌을까요?
 
-화면이 사용하는 필드만 고르면 불필요한 렌더를 모두 피할 수 있을까. 필드를 고른 결과를 매번 새 객체에 담으면 어떤 일이 생길까. 이 장에서는 선택자(selector)의 입력보다 출력의 동일성에 집중한다. 숫자 하나를 선택하는 경우, 객체를 조합하는 경우, Map과 Set을 반환하는 경우를 구분하고, `useShallow`가 비교 결과를 어떻게 안정된 참조로 바꾸는지 직접 구현한다.
+3장에서 본 `useStore`는 셀렉터의 결과를 그대로 `useSyncExternalStore`의 스냅샷으로 제공합니다. `{ count: state.count }`를 반환하면 읽을 때마다 새 객체가 생깁니다. 상태가 그대로여도 결과의 참조는 달라집니다. 이 문제를 이해하려면 ‘선택한 값의 내용’과 ‘읽기가 반환한 객체의 동일성’을 분리해야 합니다.
 
-3장에서 만든 바인딩은 `selector(store.getState())`를 React의 스냅샷으로 반환했다. 따라서 선택자는 단순히 객체에서 필드를 꺼내는 편의 문법이 아니다. React가 관찰할 값의 경계를 정한다. 스토어 전체가 바뀌어도 선택 결과가 같으면 그 변경에 따른 렌더를 줄일 수 있다. 반대로 원본 상태가 그대로여도 선택 결과가 매번 다르면 같은 상태를 안정적으로 읽지 못한다.
+이번 장에서는 `src/shallow.ts`에서 시작해 비교 함수인 `src/vanilla/shallow.ts`, 결과를 재사용하는 `src/react/shallow.ts`를 읽습니다. 마지막에는 `src/traditional.ts`가 다른 비교 경로를 제공하는 이유를 살펴보겠습니다. 이름이 비슷한 도구들이지만 하나는 같음을 판단하고, 하나는 이전 결과를 돌려주며, 다른 하나는 셀렉터와 비교 함수를 별도의 어댑터에 전달합니다.
 
-## 작은 선택이 오히려 불안정해지는 경우
+이 장의 실행 확인은 `labs/01-zustand/04-selectors/useShallow.test.tsx`에 있습니다. 같은 이름의 훅을 따로 구현하지 않고 실제 `shallow`와 `useShallow`, 기본 `create`를 함께 실행합니다.
 
-상태가 `{ count, label, noise }`를 갖고 있고 화면이 `count`와 `label`만 필요하다고 하자. 선택자에서 이 두 필드만 새 객체로 반환하는 것은 의미상 작은 결과처럼 보인다. 그러나 매번 객체 리터럴을 평가하면 새로운 참조가 생긴다. 결과의 크기가 작다는 사실과 참조가 안정적이라는 사실은 관계가 없다.
+## shallow.ts는 알고리즘이 아니라 입구입니다
 
-실습은 React를 무한히 렌더하게 만들지 않고 먼저 문제의 전제부터 검사한다. 같은 상태에 선택자를 두 번 적용해 결과 참조를 비교한다. 두 결과는 얕게 보면 같은 필드를 갖지만 `Object.is`로는 다르다.
-
-`labs/01-zustand/04-selectors/useShallow.test.tsx`
+먼저 가장 짧은 파일부터 엽니다. 이 파일은 두 줄입니다.
 
 ```ts
-it('raw object selector: same state read twice -> snapshot identity changes', () => {
-  const state = { count: 0 }
-  const select = (value: typeof state) => ({ count: value.count })
-
-  const first = select(state)
-  const second = select(state)
-
-  expect(Object.is(first, second)).toBe(false)
-  expect(shallow(first, second)).toBe(true)
-})
+// =======================
+// 예제 4.1: 비교 함수와 훅을 함께 내보내는 진입점 (src/shallow.ts 1~2행)
+// =======================
+export { shallow } from './vanilla/shallow.ts'
+export { useShallow } from './react/shallow.ts'
 ```
 
-이 테스트는 실제 무한 루프의 오류 문자열이나 React 내부의 반복 횟수를 고정하지 않는다. 우리가 통제해야 하는 계약, 즉 같은 상태를 다시 읽을 때 다른 스냅샷 참조를 만든다는 사실을 확인한다. 이후 안정화한 선택자를 실제 React에 연결하고 렌더 횟수를 검증한다. 실패 사례를 다룬다고 해서 테스트 실행 전체를 끝없이 반복시킬 필요는 없다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/shallow.ts#L1-L2)
 
-기준 버전의 [v5 마이그레이션 문서](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/docs/reference/migrations/migrating-to-v5.md#L93-L144)는 선택자가 새 참조를 반환하면 무한 루프를 일으킬 수 있다고 설명하고, 배열을 반환하는 예제와 기본 액션 함수를 새로 만드는 예제를 든다. 이 문제는 “스토어가 변경될 때 렌더 한 번이 더 발생한다”에 그치지 않는다. React가 외부 스냅샷의 일관성을 확인하려고 다시 읽어도 계속 새 참조가 나오기 때문에 안정된 상태를 확인하지 못하는 것이다.
+`shallow`와 `useShallow`는 같은 구현의 다른 이름이 아닙니다. 첫 번째는 리액트를 필요로 하지 않는 비교 함수이고, 두 번째는 리액트의 참조를 사용해 이전 결과를 보관하는 훅입니다. 두 도구가 한 경로에서 export된다고 실행 책임까지 하나가 되는 것은 아닙니다. 파일을 따라가 보면 이 분리가 분명해집니다.
 
-여기서 두 가지 흔한 수정을 구분해야 한다. 선택자 자체를 `useCallback`으로 감싸는 것은 함수 참조를 재사용한다. 하지만 함수 본문이 `{ count: state.count }`를 새로 만들면 결과는 여전히 새 객체다. `useMemo`를 스토어 훅 호출 뒤에 두는 것도 이미 훅에 전달된 불안정한 스냅샷 문제를 해결하지 못한다. 안정화해야 하는 지점은 React가 스냅샷으로 받기 전의 선택 결과다.
+이 장의 실습에서도 비교만 필요할 때는 `zustand/vanilla/shallow`를, 훅이 필요할 때는 `zustand/react/shallow`를 사용합니다. 이렇게 경로를 나누면 무엇을 테스트하는지 import에서 드러납니다. 객체 두 개를 비교하는 테스트에는 렌더가 필요 없고, 이전 결과를 재사용하는 훅의 수명은 실제 리액트 렌더 안에서 확인해야 합니다.
 
-## 가능한 가장 작은 해법
+`shallow`라는 이름은 **얕은 비교(shallow comparison)**를 뜻합니다. 그러나 ‘객체의 최상위 키만 비교한다’고 기억하면 이 버전의 구현을 다 설명하지 못합니다. 원본은 프로토타입을 확인하고, 반복 가능한 값인지 나누고, 키와 값의 쌍으로 비교할 수 있는지까지 구분합니다. 일반 객체는 그중 마지막 경로입니다.
 
-숫자와 문자열을 각각 읽는 것이 자연스럽다면 선택자를 나눌 수 있다. `count`를 읽는 호출과 `label`을 읽는 호출은 원시값을 반환하므로 추가 객체 비교가 필요 없다. 선택자를 분리하면 구독 연결이 늘 수 있지만 결과의 의미가 분명해진다. 무조건 하나의 객체로 묶는 것이 성능상 유리하다고 가정할 이유는 없다.
+## 같은 참조라면 더 보지 않습니다
 
-이미 상태 안에 안정된 객체가 있고 그 객체 전체가 화면의 단위라면 그 참조를 그대로 반환할 수 있다. 예를 들어 `state.profile`을 선택하고 프로필 변경 때만 새 프로필 객체를 만들면 다른 필드의 변경은 선택 결과를 바꾸지 않는다. 이는 상태 설계와 불변 업데이트가 선택자 비용을 결정한다는 뜻이다. 비교 함수를 복잡하게 하기 전에 데이터가 어떤 단위로 바뀌는지 살펴보면 더 작은 해법을 찾을 수 있다.
-
-여러 필드를 하나의 객체나 배열로 조합해야 한다면 얕은 비교(shallow comparison)가 유용하다. 결과의 첫 번째 단계에 있는 값들이 이전과 같으면 이전 결과 객체를 돌려주는 방식이다. 단순히 비교 결과가 참이라는 사실만 React에 전달할 수는 없다. 기본 `useStore`의 스냅샷 경로는 사용자 비교 함수를 별도 인자로 받지 않으므로 비교를 이용해 결과 참조를 재사용해야 한다. 그것이 `useShallow`의 역할이다.
-
-## 먼저 레코드만 비교하기
-
-Map과 Set, 이터러블(iterable)을 한 번에 처리하기 전에 문자열 키의 평범한 레코드를 비교하는 최소 함수를 만든다. 동일 참조면 바로 참을 반환하고, 키 개수가 같은지 확인한 뒤 각 키가 상대 객체에 실제로 존재하며 그 값이 `Object.is`로 같은지 검사한다.
-
-`labs/01-zustand/04-selectors/useShallow.ts`
+공개 함수의 앞부분을 먼저 읽겠습니다. 실제 파일에서는 보조 함수가 위에 있지만, 호출 순서를 이해하기 위해 입구에서 시작합니다.
 
 ```ts
-export function shallowRecord(
-  left: Record<string, unknown>,
-  right: Record<string, unknown>,
-): boolean {
-  if (Object.is(left, right)) {
+// =======================
+// 예제 4.2: 참조, 값의 종류, 프로토타입을 차례로 확인합니다 (src/vanilla/shallow.ts 48~62행)
+// =======================
+export function shallow<T>(valueA: T, valueB: T): boolean {
+  if (Object.is(valueA, valueB)) {
     return true
   }
-  const keys = Object.keys(left)
-  return keys.length === Object.keys(right).length
-    && keys.every((key) => Object.hasOwn(right, key) && Object.is(left[key], right[key]))
-}
-```
-
-키 존재 확인은 값 비교와 별개의 조건이다. 한 객체에 `a: undefined`가 있고 다른 객체에 `b: undefined`가 있다면 값만 읽어서는 둘 다 `undefined`처럼 보일 수 있다. 같은 키 집합을 갖는지도 확인해야 한다. 실습은 바로 이 입력을 실제 `shallow`와 비교한다. 키 개수만 같다고 내용이 같은 것은 아니다.
-
-이 함수는 중첩 객체를 재귀적으로 비교하지 않는다. 두 결과의 `profile`이 서로 다른 참조라면 안쪽 이름이 같아도 거짓이다. 선택 결과에 중첩 리터럴을 매번 만들어 넣으면 한 단계의 안정화로는 해결되지 않는다. “얕다”는 표현은 빠르다는 막연한 칭찬이 아니라 어느 깊이까지만 의미를 판단한다는 계약이다.
-
-또한 이 학습 함수는 평범한 레코드라는 제한을 가진다. 원본의 프로토타입 검사와 Map, Set, 이터러블 처리를 복제하지 않는다. 그 기능들을 모두 여기 덧붙이면 `useShallow`의 핵심인 결과 참조 재사용이 비교 알고리즘 안에 묻히기 쉽다. 대신 훅 구현은 실제 `zustand/vanilla/shallow`를 사용하고, 원본 알고리즘의 분기들은 소스와 입력별 테스트로 확인한다.
-
-## `useShallow` 만들기
-
-이전 결과를 보관할 `ref` 하나면 된다. 선택자를 실행해 다음 결과를 계산하고, 이전 결과와 얕게 같으면 이전 참조를 반환한다. 다르면 새 결과를 `ref`에 저장한 뒤 반환한다. `ref`를 바꾸는 행위 자체가 렌더를 요청하지는 않는다. 다음 스냅샷 읽기에서 어떤 참조를 돌려줄지 기억하는 용도다.
-
-`labs/01-zustand/04-selectors/useShallow.ts`
-
-```ts
-export function useShallow<T, U>(selector: (state: T) => U): (state: T) => U {
-  const previous = useRef<U>(undefined)
-  return (state) => {
-    const next = selector(state)
-    if (shallow(previous.current, next)) {
-      return previous.current as U
-    }
-    previous.current = next
-    return next
+  if (
+    typeof valueA !== 'object' ||
+    valueA === null ||
+    typeof valueB !== 'object' ||
+    valueB === null
+  ) {
+    return false
   }
+  if (Object.getPrototypeOf(valueA) !== Object.getPrototypeOf(valueB)) {
+    return false
+  }
+```
+
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L48-L62)
+
+첫 검사는 `Object.is`입니다. 같은 객체를 두 번 받으면 내부를 읽지 않고 곧바로 참을 반환합니다. 원시값도 이 단계에서 같은 값이면 끝납니다. 2장에서 만난 `NaN`과 부호 있는 0의 구분도 여기 그대로 적용됩니다. 비교 알고리즘을 더 진행하기 전에 가장 싼 동일성 판단으로 끝낼 수 있는 경우를 끝내는 것입니다.
+
+다음 조건은 서로 다른 두 값 가운데 객체가 아닌 것이 있거나 `null`이 있으면 거짓을 반환합니다. 서로 다른 숫자나 문자열을 객체처럼 열어 볼 이유가 없고, `typeof null`이 객체라고 나오는 자바스크립트의 특성도 이 분기에서 막습니다. 함수 역시 객체 검사에 통과하지 않으므로 서로 다른 함수 두 개를 내용으로 비교하지 않습니다.
+
+그다음은 프로토타입입니다. 보이는 키와 값이 모두 같아도 프로토타입이 다르면 같다고 하지 않습니다. 실습은 `Point` 인스턴스와 `{ x: 1 }`을 비교해 거짓인지 확인합니다. 같은 속성이 있다고 동일한 종류의 값이라고 취급하지 않겠다는 선택입니다. 배열과 일반 객체, Map과 Set의 혼합 비교도 이 지점에서 구분됩니다.
+
+이 검사는 깊은 타입 검증이 아닙니다. 같은 프로토타입을 가진 두 값이 의미상 항상 같은 종류의 상태라는 보장까지 하지는 않습니다. 뒤에서 볼 Date 사례처럼 같은 프로토타입을 통과한 뒤 비교할 열거 항목이 없는 값도 있습니다. 비교 함수의 이름이나 검사 하나를 전체 동등성의 보증으로 확대하지 않아야 합니다.
+
+또한 같은 참조일 때 맨 앞에서 끝난다는 점은 변경 방식에 대한 전제를 다시 보여 줍니다. 같은 객체를 직접 고친 뒤 같은 참조와 비교하면 과거 내용을 알아낼 수 없습니다. 비교 함수가 이전 객체의 역사를 보관하고 있지 않기 때문입니다. 얕은 비교를 쓴다고 불변 갱신의 필요가 사라지는 것이 아니라, 불변 갱신으로 만들어진 참조들을 어느 깊이까지 비교할지 정하는 것입니다.
+
+## iterable을 하나로 취급하지 않습니다
+
+객체와 프로토타입 검사를 통과하면 분기가 이어집니다.
+
+```ts
+// =======================
+// 예제 4.3: 반복 가능한 값과 일반 객체를 나눕니다 (src/vanilla/shallow.ts 63~74행)
+// =======================
+  if (isIterable(valueA) && isIterable(valueB)) {
+    if (hasIterableEntries(valueA) && hasIterableEntries(valueB)) {
+      return compareEntries(valueA, valueB)
+    }
+    return compareIterables(valueA, valueB)
+  }
+  // assume plain objects
+  return compareEntries(
+    { entries: () => Object.entries(valueA) },
+    { entries: () => Object.entries(valueB) },
+  )
 }
 ```
 
-이 함수는 상태 값을 받는 훅이 아니라 선택자를 받아 선택자를 반환하는 훅이다. 반환된 함수가 실제 상태를 입력으로 받을 때 비교가 일어난다. 사용하는 쪽에서는 `useStore(useShallow(selector))`처럼 조합한다. 내부 `ref`는 해당 훅 호출에 속하므로 서로 다른 컴포넌트가 같은 원본 선택자 함수를 사용해도 결과 캐시는 공유되지 않는다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L63-L74)
 
-초기 `previous.current`는 `undefined`다. 첫 결과도 `undefined`이면 비교가 참이 되어 이전 값을 반환한다. 이 경우도 결과 타입의 의미와 맞는다. 첫 결과가 객체나 숫자라면 비교가 거짓이므로 저장된다. 별도의 “초기화 완료” 상태를 도입하지 않아도 기본 비교 규칙으로 처리할 수 있다. 다만 제네릭 반환 타입과 `ref`의 초기값 때문에 해당 반환 위치의 타입 단언이 필요하다.
+원본은 두 값 모두 **반복 가능 객체(iterable)**인지 확인합니다. 배열, Map, Set처럼 반복 규약을 제공하는 값은 단순히 `Object.entries`로 속성을 열거하는 것과 다른 방식으로 읽어야 합니다. Map 안의 항목은 일반 객체의 열거 가능한 속성과 같지 않기 때문입니다.
 
-여기서 새 선택자를 반환할 때 `useCallback`을 쓰지 않았다는 점이 보일 것이다. 원본도 그렇다. 이 훅의 목표는 선택자 함수의 참조를 고정하는 것이 아니라 선택 결과의 참조를 재사용하는 것이다. 매 렌더에서 새 선택자를 받으면 그 선택자의 최신 클로저를 사용하고, 이전 결과는 같은 `ref`로 비교한다. 선택자를 처음 것에 고정하면 props나 지역 상태를 캡처한 선택자가 오래된 값을 읽을 수 있다.
-
-## 원본의 짧은 구현 읽기
-
-`sources/zustand/src/react/shallow.ts` [4~12행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/react/shallow.ts#L4-L12)
+반복 가능 여부와 entries의 존재를 판단하는 보조 함수도 짧습니다.
 
 ```ts
+// =======================
+// 예제 4.4: 반복 규약을 알아보는 두 검사 (src/vanilla/shallow.ts 1~10행)
+// =======================
+const isIterable = (obj: object): obj is Iterable<unknown> =>
+  Symbol.iterator in obj
+
+const hasIterableEntries = (
+  value: Iterable<unknown>,
+): value is Iterable<unknown> & {
+  entries(): Iterable<[unknown, unknown]>
+} =>
+  // HACK: avoid checking entries type
+  'entries' in value
+```
+
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L1-L10)
+
+`Symbol.iterator in obj`는 반복 메서드가 있는지를 봅니다. `hasIterableEntries`는 `entries`라는 속성의 존재만 확인합니다. 주석은 entries의 타입 확인을 피하기 위한 처리라고 직접 적고 있습니다. 즉 이 함수는 모든 임의 객체의 규약 준수를 검사하는 검증기가 아니라, 정상적인 컬렉션 입력을 가볍게 분류하는 비교 도구입니다.
+
+왜 iterable을 다시 둘로 나눌까요? Map은 같은 키에 같은 값이 있으면 삽입 순서가 달라도 같은 내용이라고 볼 수 있습니다. 반면 일반 반복자는 첫 값과 둘째 값의 순서 자체가 의미를 가질 수 있습니다. 둘을 같은 순서 비교로 처리하면 Map의 삽입 순서 차이를 불필요한 변경으로 보게 되고, 둘을 모두 키 집합처럼 처리하면 순서가 중요한 값을 놓칠 수 있습니다.
+
+원본은 `entries`가 있으면 키와 값의 쌍으로 비교하고, 없으면 반복자가 내놓는 값을 순서대로 비교합니다. 이것은 자료구조 이름별로 모든 경우를 나열하는 방식과 다릅니다. 공유할 수 있는 규약으로 분기합니다. 다만 같은 규약을 가진 값의 의미가 항상 같지는 않으므로, 이 일반화에서 정보가 줄어드는 경계도 함께 읽어야 합니다.
+
+## Map으로 바꾸면 순서보다 키가 남습니다
+
+entries 경로의 구현은 다음과 같습니다.
+
+```ts
+// =======================
+// 예제 4.5: 키와 값의 쌍을 Map으로 비교합니다 (src/vanilla/shallow.ts 12~27행)
+// =======================
+const compareEntries = (
+  valueA: { entries(): Iterable<[unknown, unknown]> },
+  valueB: { entries(): Iterable<[unknown, unknown]> },
+) => {
+  const mapA = valueA instanceof Map ? valueA : new Map(valueA.entries())
+  const mapB = valueB instanceof Map ? valueB : new Map(valueB.entries())
+  if (mapA.size !== mapB.size) {
+    return false
+  }
+  for (const [key, value] of mapA) {
+    if (!mapB.has(key) || !Object.is(value, mapB.get(key))) {
+      return false
+    }
+  }
+  return true
+}
+```
+
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L12-L27)
+
+입력이 이미 Map이면 그대로 사용하고, 아니면 `entries()`의 결과로 Map을 만듭니다. 두 Map의 크기를 먼저 비교한 뒤 A의 모든 키에 대해 B에도 키가 있는지, 그 값이 `Object.is`로 같은지 검사합니다. 따라서 삽입 순서가 아니라 키의 존재와 값이 판단 기준입니다.
+
+`mapB.has(key)`와 `Object.is(value, mapB.get(key))`를 둘 다 확인하는 이유도 읽어 볼 만합니다. `get`만 사용하면 존재하지 않는 키와 값이 `undefined`인 키를 구별할 수 없습니다. `{ a: undefined }`와 `{ b: undefined }`를 같다고 처리할 위험이 생깁니다. 원본의 키 존재 검사는 값의 비교만으로 놓치는 구조적 차이를 보완합니다.
+
+Set의 `entries`는 각 값을 키와 값으로 함께 제공합니다. 그래서 원소가 같으면 삽입 순서가 달라도 같은 Map으로 비교될 수 있습니다. 실습은 `new Set([1, 2])`와 `new Set([2, 1])`이 같다고 나오는지 확인합니다. Map도 서로 다른 순서로 같은 항목을 넣으면 참입니다. 원본의 바닐라 shallow 테스트 역시 이 순서 차이를 따로 확인합니다.
+
+배열은 어떨까요? 배열에도 `entries`가 있으므로 같은 경로에 들어갑니다. 하지만 배열의 키는 인덱스입니다. 첫 번째 값과 두 번째 값을 바꾸면 같은 인덱스에 대응하는 값이 달라집니다. 그래서 이 경로가 삽입 순서를 직접 비교하지 않아도 배열의 순서는 결과에 반영됩니다. ‘Map으로 바꾸니 모든 순서가 무시된다’고 요약하면 배열에서 틀리게 됩니다.
+
+Map의 값이 객체이면 그 객체는 다시 `Object.is`로 비교됩니다. 내부 필드가 같아도 다른 참조면 다릅니다. 키가 객체인 Map 역시 내용이 같은 별도 객체를 같은 키로 취급하지 않습니다. 비교는 한 단계의 항목 관계까지 내려가지만 그 안에서 다시 재귀 호출하지 않습니다. 여기서 ‘얕다’는 말의 실제 범위가 드러납니다.
+
+한 가지 의외의 경계는 같은 키를 여러 번 내놓는 entries입니다. `URLSearchParams`는 같은 이름의 매개변수를 여러 개 가질 수 있지만 Map은 키당 한 값만 남깁니다. 따라서 `a=1&a=2`와 `a=2`를 이 함수로 비교하면 마지막 값만 남아 같다고 나옵니다. 실습에서 실제 `shallow`로 확인합니다. 비교 도중 다른 자료구조로 바꾸는 선택이 어떤 정보를 버리는지 보여 주는 사례입니다.
+
+이 결과를 두 URL이 업무적으로 같다는 뜻으로 받아들이면 안 됩니다. 애플리케이션이 중복 매개변수 전체를 의미 있게 사용한다면 다른 비교 기준이 필요합니다. 원본의 알고리즘이 어떤 입력을 처리할 수 있다는 것과 그 알고리즘이 내 데이터의 동등성을 정확히 표현한다는 것은 다릅니다. 라이브러리 함수를 가져오는 일에도 도메인의 같은 값 기준을 연결해야 합니다.
+
+## 순서가 중요한 반복자는 끝까지 같이 갑니다
+
+entries가 없는 iterable은 두 반복자를 나란히 진행합니다.
+
+```ts
+// =======================
+// 예제 4.6: 일반 iterable의 순서와 길이를 비교합니다 (src/vanilla/shallow.ts 29~46행)
+// =======================
+// Ordered iterables
+const compareIterables = (
+  valueA: Iterable<unknown>,
+  valueB: Iterable<unknown>,
+) => {
+  const iteratorA = valueA[Symbol.iterator]()
+  const iteratorB = valueB[Symbol.iterator]()
+  let nextA = iteratorA.next()
+  let nextB = iteratorB.next()
+  while (!nextA.done && !nextB.done) {
+    if (!Object.is(nextA.value, nextB.value)) {
+      return false
+    }
+    nextA = iteratorA.next()
+    nextB = iteratorB.next()
+  }
+  return !!nextA.done && !!nextB.done
+}
+```
+
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L29-L46)
+
+양쪽에서 다음 값을 하나씩 얻고, 어느 한쪽이 끝나기 전까지 같은 위치의 값을 `Object.is`로 비교합니다. 값이 다르면 바로 거짓이고, 반복을 마쳤을 때 양쪽 모두 끝났어야 참입니다. 마지막 조건이 없으면 앞부분이 같은 짧은 수열과 긴 수열을 같다고 할 수 있습니다.
+
+실습은 `Symbol.iterator`만 제공하는 작은 객체를 만들어 같은 순서, 다른 순서, 다른 길이를 각각 비교합니다. 그 객체에는 entries가 없으므로 이 분기로 들어갑니다. 배열을 사용하면 앞 절의 entries 경로를 시험하게 되므로, 같은 ‘순서 비교 테스트’라도 입력 자료구조를 제대로 고르는 것이 중요합니다.
+
+이 코드는 반복자를 소비합니다. 반복의 실행이 값의 생성과 연결되어 있거나 한 번만 읽을 수 있는 반복자라면 비교 자체가 읽기 동작입니다. 일반적인 상태 셀렉터의 결과로 이미 계산된 배열을 쓰는 경우와 같은 비용 모델로 생각할 수 없습니다. 원본은 범용 iterable을 지원하지만 반복을 무료로 만들거나 결과를 별도로 보관하지 않습니다.
+
+반복 값 안에 중첩 객체가 있으면 역시 참조만 비교합니다. 깊은 비교를 위해 다시 `shallow`를 부르는 코드가 없습니다. 따라서 이 함수의 성격은 입력의 바깥 구조를 한 단계 펼쳐 구성원들을 동일성으로 비교하는 데 가깝습니다. 순서와 길이 검사도 그 한 단계의 관계를 정하는 것입니다.
+
+## 일반 객체에서 보이지 않는 값들
+
+iterable 경로에 들어가지 않은 객체는 `Object.entries`의 결과를 entries 비교기에 넘깁니다. 일반 레코드에서는 익숙한 최상위 속성 비교가 됩니다. 키가 같고 각 값의 참조나 원시값이 같으면 참입니다. 속성이 추가되거나 사라지면 Map 크기나 키 존재 검사에서 거짓이 됩니다.
+
+그러나 `Object.entries`가 읽는 것은 열거 가능한 문자열 키의 값입니다. symbol 키나 열거 불가능한 속성은 이 비교에 포함되지 않습니다. 실습은 같은 symbol 키의 값만 다른 두 객체를 비교해 참이 나오는지 확인합니다. 보이는 코드에 중요한 값이 있다는 이유만으로 모든 객체 속성이 비교 대상에 들어간다고 가정해서는 안 됩니다.
+
+Date의 내부 시각도 일반 열거 항목이 아닙니다. 두 Date는 프로토타입이 같고 일반 객체 경로의 entries가 비어 있으므로, 서로 다른 시각을 담아도 참이 나올 수 있습니다. 원본 테스트에는 아예 `unsupported cases` 아래에 Date 사례가 있습니다. 이 책의 실습도 서로 다른 시각의 Date 두 개를 실제 함수에 넣어 그 경계를 확인합니다.
+
+이 경우 필요한 것이 시각의 동등성이라면 셀렉터에서 시각을 나타내는 원시값을 고르거나 그 의미에 맞는 비교를 사용해야 합니다. shallow를 더 자주 호출한다고 내부 값이 보이기 시작하지는 않습니다. 최적화 도구를 선택하기 전에 어떤 변화가 화면에 의미 있는지 정해야 하는 이유입니다.
+
+중첩 객체도 비슷한 질문을 던집니다. `{ profile: { name: 'Ada' } }`를 매번 새로 만들면 바깥을 얕게 비교해도 `profile` 참조가 달라 거짓입니다. `useShallow`를 붙이면 모든 객체 생성이 해결된다는 기대는 여기서 깨집니다. 바깥 묶음만 새로 만들고 내부에서 선택한 참조들은 안정적인 경우에 맞는 도구입니다.
+
+## useShallow는 계산을 건너뛰지 않습니다
+
+비교 함수의 계약을 알았으니 이제 그 결과를 사용하는 훅으로 이동하겠습니다.
+
+```ts
+// =======================
+// 예제 4.7: 같으면 이전 결과를 돌려주는 useShallow (src/react/shallow.ts 1~12행)
+// =======================
+import React from 'react'
+import { shallow } from '../vanilla/shallow.ts'
+
 export function useShallow<S, U>(selector: (state: S) => U): (state: S) => U {
   const prev = React.useRef<U>(undefined)
   return (state) => {
@@ -109,106 +231,128 @@ export function useShallow<S, U>(selector: (state: S) => U): (state: S) => U {
 }
 ```
 
-원본은 삼항 연산자의 대입 결과로 새 참조를 돌려주고 우리는 `if`와 명시적 대입으로 나누었다. 동작은 같다. 둘 다 선택자를 매번 실행한다. 따라서 `useShallow`를 추가했다고 비싼 필터링과 정렬 계산이 자동으로 생략되는 것은 아니다. 계산 결과가 같을 때 React에 넘기는 참조를 재사용할 뿐이다. 결과 안정화와 계산 메모이제이션(memoization)을 구별해야 한다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/react/shallow.ts#L1-L12)
 
-진입점도 확인하자. [`src/shallow.ts` 1~2행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/shallow.ts#L1-L2)은 `shallow`와 `useShallow`를 각각 다른 파일에서 다시 내보낸다. React를 사용하지 않는 곳에서 비교만 필요하면 바닐라 비교 함수를 볼 수 있고, 훅의 구현은 React 디렉터리에서 읽는다. 파일 이름이 같은 기능처럼 보여도 비교 알고리즘과 결과 저장의 책임은 분리되어 있다.
+`prev`는 이 훅 호출이 마지막으로 돌려준 결과를 기억합니다. 반환된 셀렉터가 실행되면 원래 셀렉터로 `next`를 계산하고, 이전 결과와 얕게 비교합니다. 같으면 `prev.current`를 그대로 돌려주고 다르면 새 결과로 교체합니다. 참조를 안정화하는 일이 실제로 일어나는 지점은 이 삼항식입니다.
 
-## 원본 `shallow`의 판단 순서
+여기서 먼저 계산하고 나중에 비교한다는 순서를 놓치지 않아야 합니다. `useShallow`는 셀렉터 실행을 생략하는 캐시가 아닙니다. 실습은 셀렉터를 기록 함수로 감싼 뒤 같은 상태를 두 번 읽습니다. 셀렉터는 두 번 실행되지만 두 번째 결과는 첫 번째와 같은 참조입니다. 계산 횟수와 반환 참조의 재사용이 별개의 효과라는 것을 확인합니다.
 
-원본 비교는 [`src/vanilla/shallow.ts` 48~74행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L48-L74)에 모여 있다. 순서는 다음과 같다. 먼저 `Object.is`로 같으면 참이다. 둘 중 하나가 객체가 아니거나 `null`이면 거짓이다. 다음에는 프로토타입이 같은지 확인한다. 둘 다 이터러블이면 entries 기반 비교 또는 순서 기반 비교로 간다. 그 밖에는 일반 객체의 `Object.entries`를 비교한다.
+이전 결과의 저장 위치도 중요합니다. `useRef`가 컴포넌트의 훅 호출에 속하므로 서로 다른 소비자가 같은 전역 결과 하나를 나누어 쓰는 것은 아닙니다. 각 소비자는 자신의 이전 선택 결과를 비교합니다. 이 방식은 props를 캡처한 셀렉터를 사용할 때도 자연스럽습니다. 같은 스토어를 보더라도 소비자마다 다른 관찰값을 가질 수 있기 때문입니다.
 
-첫 단계 덕분에 원시값도 처리할 수 있다. 숫자 1 두 개는 참이고 1과 2는 거짓이다. 함수도 같은 함수 참조이면 첫 단계에서 참이다. 서로 다른 함수는 객체 비교 경로로 들어가지 않고 거짓이 된다. 함수 본문의 텍스트나 실행 결과를 비교하는 것이 아니다. 비교 함수가 부수 효과가 있는 함수를 실행해서 동등성을 알아내는 일은 없다.
+반환 함수는 `useCallback`으로 감싸져 있지 않습니다. 새 렌더에서 전달한 최신 셀렉터를 기억하는 함수를 반환하고, 이전 결과는 ref에 남깁니다. 그래서 props가 바뀌면 새 셀렉터 계산을 수행하면서도, 계산 결과가 얕게 같다면 기존 결과 참조를 재사용할 수 있습니다. 함수 참조와 결과 참조를 따로 다루는 설계가 다시 나옵니다.
 
-프로토타입 검사는 같은 필드 모양만 가진 다른 종류의 값을 구별한다. 실습에서는 `Point` 인스턴스와 `{ x: 1 }`을 비교한다. 눈에 보이는 키와 값이 같아도 프로토타입이 다르므로 거짓이다. 배열과 같은 숫자 키를 가진 일반 객체도 같은 구조로 취급하지 않는다. 타입스크립트의 구조적 타입 호환성과 이 런타임 동등성은 서로 다른 규칙이다.
+원본의 `does not cause stale closure issues` 테스트는 컴포넌트 지역 상태를 셀렉터 결과에 포함하고 그 값이 바뀌는지 확인합니다. 이 장의 실습은 suffix props를 a에서 b로 바꿉니다. 이전 결과를 기억한다는 이유로 이전 props까지 붙잡는 것이 아니라, 최신 계산에 대한 비교만 수행해야 합니다. 결과 재사용이 정확성을 깨뜨리지 않는지 보는 테스트입니다.
 
-## Map과 Set은 삽입 순서 대신 항목을 비교한다
+## 새 객체 셀렉터를 실제로 실행해 봅니다
 
-원본의 [`compareEntries` 12~27행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L12-L27)은 Map이면 그대로 사용하고, 그 밖의 entries 제공 값은 `new Map(value.entries())`로 바꾼다. 크기를 비교한 뒤 왼쪽의 각 키가 오른쪽에 있으며 값이 `Object.is`로 같은지 확인한다. 따라서 Map의 항목 삽입 순서가 달라도 같은 키와 값을 가지면 참이다.
+이제 처음의 수수께끼로 돌아갈 수 있습니다. 기본 `create`가 사용하는 `getSnapshot`은 셀렉터 결과를 반환합니다. 상태가 바뀌지 않아도 새 객체를 반환하면 반복 읽기의 결과가 계속 달라집니다. 이 버전에서는 단순히 상태 변경마다 한 번 더 렌더하는 수준을 넘어 반복 갱신 오류로 이어질 수 있습니다.
 
-Set의 `entries()`는 각 원소를 키와 값 양쪽에 둔 쌍을 제공한다. 이 쌍들을 Map으로 만들면 같은 원소 집합인지 비교할 수 있다. 그래서 Set의 삽입 순서가 바뀌어도 참이 된다. 원소가 객체라면 그 객체의 참조가 중요하다. 같은 모양의 객체를 따로 만들어 넣은 두 Set은 원소의 정체성이 다르므로 같지 않다.
+공식 저장소의 [v5 마이그레이션 가이드](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/docs/reference/migrations/migrating-to-v5.md)는 안정된 셀렉터 결과를 요구하는 변경을 별도 절로 설명합니다. 배열로 여러 필드를 묶는 경우와 fallback 함수를 매번 새로 만드는 경우도 같은 문제입니다. 반환한 값의 타입이 객체이냐 함수이냐보다 같은 입력에서 새 참조가 계속 나오는지가 중요합니다.
 
-배열도 entries를 제공하지만 키는 인덱스다. `[1, 2]`와 `[2, 1]`은 키 0과 1에 대응하는 값이 다르므로 거짓이다. Map과 Set의 순서를 무시한다고 해서 모든 이터러블의 순서를 무시하는 것은 아니다. 같은 비교 도구를 사용하더라도 어떤 키를 제공하는지가 결과를 결정한다. 이 설명은 “배열은 순서 비교, Set은 무순서 비교”라는 암기보다 원본의 분기를 더 잘 따라간다.
+실습은 실제 바운드 훅에 `state => ({ count: state.count })`를 넣어 렌더합니다. 오류 메시지의 반복 갱신 종류를 확인하고, 이 실패 경로에서 발생하는 콘솔 오류도 관찰합니다. 무한 루프를 시간 제한으로 끊어 성공 처리하는 테스트가 아니라, 리액트가 그 상황을 오류로 판단한 결과를 검증합니다. 이 테스트가 확인하는 것은 설치된 리액트와 Zustand 조합의 실제 동작입니다.
 
-실습에서는 삽입 순서가 다른 Map과 Set, 순서가 다른 배열, 중첩 참조가 다른 객체를 각각 검증한다. 원본 [바닐라 shallow 테스트](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/tests/vanilla/shallow.test.tsx#L54-L139)도 Map과 Set의 항목과 참조를 비교하는 사례를 포함한다. 단지 `shallow({}, {})`가 참인지 보는 것으로는 이 알고리즘의 지원 범위를 알 수 없다.
+해결할 때는 먼저 한 필드의 안정된 값을 선택할 수 있는지 봅니다. 여러 값이 필요하면 각각 선택하거나, 바깥 객체만 묶고 내부 값들이 안정적인 경우 `useShallow`를 적용할 수 있습니다. 후자는 바깥의 새 객체가 얕게 같으면 이전 객체를 반환하므로 `useSyncExternalStore`가 같은 스냅샷으로 볼 수 있습니다.
 
-## entries 없는 이터러블
+실습의 정상 렌더 테스트는 숫자와 문자열을 객체로 묶어 `useShallow`에 넣습니다. 선택하지 않은 `noise`만 바꾸면 렌더 횟수는 그대로이고, 선택한 `count`를 바꾸면 화면이 갱신됩니다. 참조를 무조건 고정해 변경을 숨기는 함수라면 두 번째 확인에서 실패합니다. 필요 없는 변경은 걸러 내되 필요한 변경은 남긴다는 두 방향을 함께 봅니다.
 
-반복 가능한 값이지만 entries를 제공하지 않는 경우에는 순서대로 비교한다. [`compareIterables` 29~46행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla/shallow.ts#L29-L46)은 양쪽 이터레이터에서 `next()`를 호출하며 값이 같은지 검사한다. 하나라도 다르면 거짓이고, 마지막에는 양쪽이 모두 끝났는지 확인한다. 공통 앞부분이 같아도 한쪽이 더 길면 같지 않다.
+## traditional.ts는 비교를 다른 곳에 맡깁니다
 
-실습의 사용자 정의 이터러블은 숫자 배열을 차례대로 yield한다. 같은 순서와 길이이면 참, 순서가 다르거나 길이가 다르면 거짓이다. 이 테스트는 타이머와 관계없다. 이터레이터를 실제로 진행시켜 나온 값들을 비교한다. 무한 이터러블이나 다음 값을 얻는 데 부수 효과가 있는 이터러블은 선택 결과로 다루기 전에 별도의 계약을 생각해야 한다.
+기본 `create`에 예전 사용법처럼 비교 함수를 두 번째 인자로 넘길 수 있다고 생각할 수 있습니다. 하지만 이 버전의 기본 바운드 훅은 셀렉터 인자만 받습니다. 사용자 비교 함수를 받는 별도 경로는 `traditional.ts`에 있습니다. 먼저 import를 보면 차이가 드러납니다.
 
-특히 제너레이터 객체는 소비하면 진행 위치가 바뀔 수 있다. 비교가 읽기 전용처럼 보이지만 `next()`를 실행한다는 사실은 남는다. 원본의 비교가 모든 객체를 비파괴적으로 깊이 관찰하는 도구라고 가정하지 않는다. React 선택자는 반복 읽기 가능하고 순수한 결과를 제공하는 편이 안전하다. 한 번 소비되는 스트림을 반환해 비교 함수가 매번 다른 진행 상태를 보게 만드는 구조는 이 요구와 잘 맞지 않는다.
+```ts
+// =======================
+// 예제 4.8: 별도 셀렉터 어댑터를 가져오는 traditional (src/traditional.ts 1~12행)
+// =======================
+import React from 'react'
+import useSyncExternalStoreExports from 'use-sync-external-store/shim/with-selector'
+import { createStore } from './vanilla.ts'
+import type {
+  ExtractState,
+  Mutate,
+  StateCreator,
+  StoreApi,
+  StoreMutatorIdentifier,
+} from './vanilla.ts'
 
-## 일반 객체와 지원 범위의 끝
+const { useSyncExternalStoreWithSelector } = useSyncExternalStoreExports
+```
 
-일반 객체 경로는 `Object.entries`로 보이는 자체 열거 가능한 문자열 키를 비교한다. 비열거 속성, 심벌 키, 클래스의 내부 슬롯까지 의미를 해석하지 않는다. 실습에서 다른 시각을 가진 두 Date는 같은 것으로 비교된다. 같은 Date 프로토타입을 가지며 비교할 일반 entries가 비어 있기 때문이다. 이 결과는 Date의 시간이 같다는 뜻이 아니라 이 비교가 그 내부 값을 검사하지 않는다는 뜻이다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L1-L12)
 
-원본 [지원하지 않는 Date 사례](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/tests/vanilla/shallow.test.tsx#L227-L237)도 그 한계를 명시한다. 따라서 날짜가 화면의 의미라면 `getTime()` 결과 같은 원시값을 선택하거나 그 도메인에 맞는 비교를 사용해야 한다. 함수 이름이 `shallow`라고 모든 JavaScript 값의 의미를 올바르게 비교해 줄 것이라고 기대해서는 안 된다.
+이 경로는 `use-sync-external-store/shim/with-selector`에서 `useSyncExternalStoreWithSelector`를 가져옵니다. 기본 `react.ts`가 리액트의 훅에 선택 결과를 직접 전달했던 것과 다릅니다. 이 실습 환경에는 선택적 의존성인 `use-sync-external-store`가 설치되어 있지 않으므로, 이 경로는 소스를 읽어 설명하며 실행한 테스트로 제시하지 않습니다.
 
-entries를 Map으로 바꾸는 방식의 의미도 알아 두어야 한다. 같은 키가 여러 번 나오는 이터러블이면 Map 생성 과정에서 키가 합쳐진다. 예를 들어 중복 키의 순서 자체가 의미인 자료형은 단순한 키-값 집합으로 비교하면 정보를 잃을 수 있다. 원본은 지원하는 일반 사용을 위한 얕은 비교 도구이지, 모든 자료형의 동등성 증명기가 아니다. 선택 결과를 평범하고 명확한 데이터로 유지하면 이러한 경계가 작아진다.
+실제 호출부를 보면 무엇을 위임하는지 더 분명해집니다.
 
-## 실제 렌더 횟수로 확인하기
-
-학습용 `useShallow`와 원본 `useShallow`에 같은 렌더 테스트를 적용한다. `count`와 `label`을 새 객체에 담아 선택하되 `noise`만 갱신했을 때는 실행 횟수가 늘지 않아야 한다. `count`를 바꾸면 한 번 더 렌더되어 새 텍스트가 보여야 한다.
-
-`labs/01-zustand/04-selectors/useShallow.test.tsx`
-
-```tsx
-function Counter() {
-  const selected = useCounter(stabilize((state) => ({
-    count: state.count, label: state.label,
-  })))
-  renders += 1
-  return <output>{selected.label}:{selected.count}</output>
+```ts
+// =======================
+// 예제 4.9: 스냅샷과 셀렉터, 비교 함수를 나누어 전달합니다 (src/traditional.ts 31~45행)
+// =======================
+export function useStoreWithEqualityFn<TState, StateSlice>(
+  api: ReadonlyStoreApi<TState>,
+  selector: (state: TState) => StateSlice = identity as any,
+  equalityFn?: (a: StateSlice, b: StateSlice) => boolean,
+) {
+  const slice = useSyncExternalStoreWithSelector(
+    api.subscribe,
+    api.getState,
+    api.getInitialState,
+    selector,
+    equalityFn,
+  )
+  React.useDebugValue(slice)
+  return slice
 }
 ```
 
-이 테스트에서 `stabilize`에는 학습용 또는 원본 훅이 들어간다. 첫 렌더 뒤 `noise`를 바꾸면 새 선택 객체는 계산되지만 얕게 같으므로 이전 참조가 반환된다. React가 받는 스냅샷은 같다. `count`를 바꾸면 얕은 비교가 거짓이므로 새 참조를 반환하고 화면이 갱신된다. 따라서 “선택자가 실행되지 않았다”가 아니라 “실행 결과를 재사용했다”가 정확한 설명이다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L31-L45)
 
-다른 테스트에서는 훅이 반환한 선택자를 같은 상태에 두 번 적용하고 두 결과가 `toBe`로 같은지 확인한다. 값 비교인 `toEqual`만 쓰면 새 객체 두 개도 통과할 수 있다. 참조 재사용을 주장하는 테스트는 참조를 비교해야 한다. 원본의 [이전 결과 인스턴스 재사용 테스트](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/tests/shallow.test.tsx#L92-L119)도 같은 핵심을 다룬다.
+여기서는 `api.getState`와 `api.getInitialState`를 그대로 넘기고, 셀렉터와 `equalityFn`을 별도 인자로 전달합니다. 기본 경로처럼 미리 `selector(api.getState())`로 합쳐 놓지 않습니다. 원래 스냅샷을 읽고 선택 결과를 비교하는 일을 with-selector 어댑터에 맡기는 형태입니다. 이 파일만 읽고 그 외부 어댑터의 내부 캐시까지 구현한 것처럼 설명하지는 않겠습니다.
 
-선택자의 클로저가 바뀌는 테스트도 둔다. props로 받은 접미사가 `a`에서 `b`로 바뀌면 새 결과에는 `b`가 들어가야 한다. 이전 결과를 보관한다는 이유로 이전 선택자를 고정해서는 안 된다. 원본의 [오래된 클로저 문제를 확인하는 테스트](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/tests/shallow.test.tsx#L155-L180)는 지역 상태를 선택 결과에 포함해 그 갱신을 확인한다.
-
-## `traditional.ts`는 다른 연결 경로다
-
-기본 `create`에 비교 함수를 두 번째 인자로 넣는 예제를 다른 버전의 글에서 보았을 수 있다. 이 책의 기준 버전에서는 그 역할을 `zustand/traditional`의 `createWithEqualityFn`과 `useStoreWithEqualityFn`이 제공한다. [`traditional.ts` 31~44행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L31-L44)은 `useSyncExternalStoreWithSelector`에 전체 상태 읽기 함수, 초기 상태 읽기 함수, 선택자, 비교 함수를 각각 전달한다.
-
-`sources/zustand/src/traditional.ts` [36~42행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L36-L42)
+바운드 훅을 만드는 쪽도 기본 `createImpl`과 닮았지만 비교 함수의 기본값을 추가로 기억합니다.
 
 ```ts
-const slice = useSyncExternalStoreWithSelector(
-  api.subscribe,
-  api.getState,
-  api.getInitialState,
-  selector,
-  equalityFn,
-)
+// =======================
+// 예제 4.10: 기본 비교 함수를 기억하는 생성기 (src/traditional.ts 66~88행)
+// =======================
+const createWithEqualityFnImpl = <T>(
+  createState: StateCreator<T, [], []>,
+  defaultEqualityFn?: <U>(a: U, b: U) => boolean,
+) => {
+  const api = createStore(createState)
+
+  const useBoundStoreWithEqualityFn: any = (
+    selector?: any,
+    equalityFn = defaultEqualityFn,
+  ) => useStoreWithEqualityFn(api, selector, equalityFn)
+
+  Object.assign(useBoundStoreWithEqualityFn, api)
+
+  return useBoundStoreWithEqualityFn
+}
+
+export const createWithEqualityFn = (<T>(
+  createState: StateCreator<T, [], []> | undefined,
+  defaultEqualityFn?: <U>(a: U, b: U) => boolean,
+) =>
+  createState
+    ? createWithEqualityFnImpl(createState, defaultEqualityFn)
+    : createWithEqualityFnImpl) as CreateWithEqualityFn
 ```
 
-기본 바인딩은 선택 결과를 곧바로 `useSyncExternalStore`의 스냅샷으로 사용했다. 이 경로는 전체 스냅샷과 선택자 비교를 별도의 연결 함수에 전달한다. 따라서 사용자 지정 비교가 필요한 경우에 선택할 수 있다. [`createWithEqualityFnImpl` 66~79행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L66-L79)은 기본 비교 함수를 기억하고 호출별 비교 함수가 없을 때 사용한다. 훅에 API를 붙이는 구조는 기본 `create`와 같다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L66-L88)
 
-이 파일은 [`2행`](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/traditional.ts#L1-L12)에서 `use-sync-external-store/shim/with-selector`를 import한다. 실습 환경에는 이 선택적 패키지가 설치되어 있지 않으므로 이 장의 실행 테스트는 기본 `create`와 `useShallow` 경로를 사용한다. `traditional` 설명은 읽은 원본과 원본 테스트에 근거하며, 해당 경로를 실습 환경에서 실행했다고 주장하지 않는다. 비교 함수 하나를 설명하려고 책의 공용 의존성 설정을 임의로 바꾸지 않는다.
+`createWithEqualityFnImpl`은 스토어를 하나 만들고 `defaultEqualityFn`을 기억합니다. 소비자가 비교 함수를 따로 넘기지 않으면 그 기본값을 사용하고, 넘기면 해당 호출의 값을 사용합니다. 메서드를 훅에 붙이는 `Object.assign`과 커링된 호출의 분기는 기본 생성기와 같은 역할입니다. 차이는 스토어의 상태 보관 방식이 아니라 리액트로 읽어 오는 선택과 비교 경로입니다.
 
-사용자 지정 비교 함수는 “참이면 새 값을 무시해도 된다”는 의미를 가진다. 표시 결과에 영향을 주는 필드를 비교에서 빠뜨리면 오래된 값이 남을 수 있다. 무조건 참을 반환하는 함수는 가장 적은 렌더 횟수를 만들 수 있지만 올바른 화면을 보장하지 않는다. 최적화의 목적은 렌더 수 자체를 최소화하는 것이 아니라 동일한 관찰 결과에 대한 불필요한 작업을 줄이는 것이다.
+두 방법 가운데 어느 것이 옳다는 결론을 먼저 내릴 필요는 없습니다. 기본 경로에서 얕게 같은 결과의 참조만 재사용하려면 `useShallow`가 맞습니다. 애플리케이션이 별도의 비교 함수를 전달하는 계약을 필요로 한다면 traditional 경로와 그 의존성을 함께 검토할 수 있습니다. 중요한 것은 기본 훅에 존재하지 않는 인자를 있다고 가정하거나 두 경로의 동작을 섞어 설명하지 않는 것입니다.
 
-## 비교보다 먼저 지켜야 하는 불변성
+## 정리하면
 
-Map과 Set을 비교할 수 있다는 사실이 같은 Map이나 Set을 직접 수정해도 된다는 뜻은 아니다. 이전 결과와 다음 결과가 같은 컨테이너 참조이면 원본 shallow는 첫 `Object.is` 단계에서 참을 반환한다. 이미 같은 객체를 수정했다면 이전 내용을 따로 복구해 비교할 수 없다. 선택 결과의 안정화는 변화하지 않은 참조를 믿는 설계이지 모든 직접 변경을 탐지하는 감시 장치가 아니다.
+- 기본 `create`의 스냅샷은 셀렉터 결과입니다. 새 객체를 계속 반환하면 상태가 그대로여도 반복 갱신으로 이어질 수 있습니다.
+- `shallow`는 참조와 프로토타입을 확인한 뒤 entries, 순서 있는 iterable, 일반 객체 경로를 나눕니다.
+- 비교는 재귀적이지 않습니다. Date 내부 값, symbol 키, 중복 entries처럼 의미가 빠지는 경계를 알아야 합니다.
+- `useShallow`는 셀렉터를 실행한 뒤 얕게 같으면 이전 결과를 반환합니다. 계산 생략이 아니라 참조 재사용입니다.
+- `traditional.ts`는 셀렉터와 비교 함수를 별도 어댑터에 전달하며, 이 실습에서는 의존성이 없어 실행하지 않습니다.
 
-따라서 컬렉션을 바꾸는 액션에서도 바뀐 컬렉션은 새 인스턴스로 만들고 바뀌지 않은 부분은 기존 참조를 유지하는 규칙이 중요하다. 그러면 루트 스토어의 변경 감지, 선택 결과의 비교, 이전 스냅샷을 사용하는 로그가 같은 의미의 변경을 관찰한다. 비교 함수를 더 깊게 만드는 것보다 상태 전이의 참조 계약을 먼저 맞추어야 한다.
+제가 이 코드를 읽고 바꾼 질문은 ‘어떻게 렌더를 줄일까’보다 ‘무엇을 같은 관찰값이라고 볼까’입니다. 비교 기준이 틀리면 필요한 변경을 숨기고, 결과가 불안정하면 없는 변경을 계속 만들어 냅니다. 최적화는 그 기준을 정확히 정한 뒤에 얻는 효과입니다.
 
-## 원본과의 차이와 선택 기준
-
-- `shallowRecord`는 평범한 문자열 키 레코드만 대상으로 한다. 원본의 프로토타입과 iterable 분기는 재구현하지 않고 실제 원본 비교 함수를 테스트했다.
-- 학습용 `useShallow`는 결과 참조 재사용에서 원본과 같은 구조다. 입력 함수의 실행을 생략하는 캐시로 확장하지 않았다.
-- 무한 루프를 실제로 장시간 돌리는 대신 불안정한 스냅샷의 전제를 직접 증명하고 수정 경로의 렌더 횟수를 측정했다.
-- `traditional`은 선택적 의존성 미설치로 소스 읽기만 수행한다. 실행한 기본 경로의 결과와 구분한다.
-
-## 정리와 연습 문제
-
-선택자의 중요한 계약은 필요한 값을 고른다는 데서 끝나지 않는다. 같은 의미의 상태를 읽을 때 React에 안정된 결과를 제공해야 한다. 원시값이나 기존 객체 참조를 선택하는 것이 가장 단순하고, 여러 값을 조합할 때는 `useShallow`가 이전 결과를 재사용한다. 다만 얕은 비교가 살피지 않는 깊이와 자료형의 의미는 개발자가 결정해야 한다.
-
-1. 선택 결과 안에 새 중첩 객체를 넣고 `shallow` 결과가 왜 거짓인지 확인하라. 해답 방향은 필드를 평평하게 선택하거나 안정된 중첩 참조를 반환하는 것이다.
-2. `useShallow`로 감싼 선택자의 실행 횟수와 컴포넌트 렌더 횟수를 별도로 기록하라. 해답 방향은 두 숫자가 같은 지표가 아니라는 점을 보여 주는 것이다. React 내부 읽기 횟수의 특정 숫자를 공개 계약으로 고정하지 않는다.
-3. Map의 값으로 같은 객체 참조를 넣은 경우와 내용만 같은 새 객체를 넣은 경우를 비교하라. 해답 방향은 키 존재 확인과 값의 `Object.is` 비교를 따로 추적하는 것이다.
-4. 날짜 두 개를 비교해야 하는 화면에 적절한 선택자를 설계하라. 해답 방향은 Date 객체의 빈 entries에 기대지 않고 화면 의미에 맞는 원시값을 선택하는 것이다.
+다음 장에서는 비교의 단위에서 소유권의 단위로 돌아갑니다. 셀렉터가 정확해도 서로 다른 요청이 같은 스토어를 공유하면 잘못된 값을 정확하게 읽게 됩니다. 요청, 테스트, Context의 수명을 실제 원본과 함께 살펴보겠습니다.

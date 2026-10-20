@@ -13,7 +13,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it('async hydration: pending read -> initial state persists until exact completion signal', async () => {
+it('비동기 읽기가 끝나기 전에는 초기값을 보여 주고 완료 신호 뒤 복원값을 보여 준다', async () => {
   const controlled = createControlledStorage()
   const store = createPersistedCounter(controlled.storage, 0, false)
   const finished = deferred<void>()
@@ -33,7 +33,7 @@ it('async hydration: pending read -> initial state persists until exact completi
   unsubscribe()
 })
 
-it('manual hydration: listeners registered before rehydrate -> lifecycle order and flags are observable', async () => {
+it('수동 복원은 시작 이벤트와 전후 콜백을 거쳐 완료 이벤트를 알린다', async () => {
   const controlled = createControlledStorage()
   const events: string[] = []
   const store = createStore(persist(() => ({ count: 0 }), {
@@ -59,7 +59,7 @@ it('manual hydration: listeners registered before rehydrate -> lifecycle order a
   stopFinish()
 })
 
-it('async hydration: read rejects -> error callback runs without a success finish event', async () => {
+it('비동기 읽기가 실패하면 오류 콜백만 받고 성공 완료 이벤트는 받지 않는다', async () => {
   const controlled = createControlledStorage()
   const after = vi.fn()
   const finish = vi.fn()
@@ -81,7 +81,7 @@ it('async hydration: read rejects -> error callback runs without a success finis
   expect(store.getState().count).toBe(0)
 })
 
-it('concurrent hydration: older read resolves last -> newer hydration remains authoritative', async () => {
+it('먼저 시작한 읽기가 나중에 끝나도 더 최근 복원 결과를 덮지 않는다', async () => {
   const controlled = createControlledStorage()
   const store = createPersistedCounter(controlled.storage)
 
@@ -95,7 +95,7 @@ it('concurrent hydration: older read resolves last -> newer hydration remains au
   expect(store.getState().count).toBe(2)
 })
 
-it('SSR: synchronous restore differs from current state -> matching initial snapshots hydrate cleanly', async () => {
+it('현재 복원값이 달라도 서버와 브라우저의 초기 스냅샷이 같으면 정상 연결된다', async () => {
   const emptyStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
   const serverStore = createPersistedCounter(emptyStorage, 0, false)
   localStorage.setItem('counter', JSON.stringify({ state: { count: 9 }, version: 0 }))
@@ -120,7 +120,7 @@ it('SSR: synchronous restore differs from current state -> matching initial snap
   container.remove()
 })
 
-it('SSR: server and client initial snapshots differ -> hydration reports a mismatch', async () => {
+it('서버와 브라우저의 초기 스냅샷이 다르면 리액트가 불일치를 보고한다', async () => {
   const emptyStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
   const serverStore = createPersistedCounter(emptyStorage, 0)
   const clientStore = createPersistedCounter(emptyStorage, 1)
@@ -142,7 +142,7 @@ it('SSR: server and client initial snapshots differ -> hydration reports a misma
   container.remove()
 })
 
-it('hydration gate: skipHydration and effect restore -> shared fallback precedes restored UI', async () => {
+it('자동 복원을 생략하면 같은 fallback으로 연결한 뒤 이펙트에서 복원할 수 있다', async () => {
   const controlled = createControlledStorage()
   const serverStore = createPersistedCounter(controlled.storage)
   const clientStore = createPersistedCounter(controlled.storage)
@@ -174,7 +174,7 @@ it('hydration gate: skipHydration and effect restore -> shared fallback precedes
   container.remove()
 })
 
-it('experimental ssrSafe: explicit SSR mode -> both action and external writes throw', () => {
+it('실험적 ssrSafe의 서버 모드는 액션과 외부 갱신을 모두 막는다', () => {
   const store = createStore<{ count: number; increment: () => void }>()(
     unstable_ssrSafe((set) => ({
       count: 0, increment: () => set({ count: 1 }),
@@ -184,4 +184,75 @@ it('experimental ssrSafe: explicit SSR mode -> both action and external writes t
   expect(() => store.getState().increment()).toThrow('Cannot set state of Zustand store in SSR')
   expect(() => store.setState({ count: 2 })).toThrow('Cannot set state of Zustand store in SSR')
   expect(store.getState().count).toBe(0)
+})
+
+it('clearStorage는 진행 중인 복원을 무효화하지만 메모리 상태를 지우지 않는다', async () => {
+  const controlled = createControlledStorage()
+  const store = createPersistedCounter(controlled.storage)
+  const finish = vi.fn()
+  store.persist.onFinishHydration(finish)
+  const hydration = store.persist.rehydrate()
+  store.setState({ count: 9 })
+
+  store.persist.clearStorage()
+  controlled.reads[0].resolve(JSON.stringify({ state: { count: 1 }, version: 0 }))
+  await hydration
+
+  expect(store.getState().count).toBe(9)
+  expect(controlled.removals).toEqual(['counter'])
+  expect(finish).not.toHaveBeenCalled()
+})
+
+it('복원을 하나만 진행해도 기본 merge는 대기 중 사용자 값을 저장값으로 덮을 수 있다', async () => {
+  const controlled = createControlledStorage()
+  const store = createPersistedCounter(controlled.storage)
+  const hydration = store.persist.rehydrate()
+
+  store.setState({ count: 100 })
+  controlled.reads[0].resolve(JSON.stringify({ state: { count: 42 }, version: 0 }))
+  await hydration
+
+  expect(store.getState().count).toBe(42)
+})
+
+it('동기 복원 후속 콜백이 액션을 실행하면 그 최신 상태가 생성 결과로 남는다', () => {
+  type Counter = { count: number; increment: () => void }
+  localStorage.setItem('counter', JSON.stringify({ state: { count: 4 }, version: 0 }))
+
+  const store = createStore<Counter>()(persist((set) => ({
+    count: 0, increment: () => set((state) => ({ count: state.count + 1 })),
+  }), {
+    name: 'counter', storage: createJSONStorage(() => localStorage),
+    onRehydrateStorage: () => (state) => state?.increment(),
+  }))
+
+  expect(store.getState().count).toBe(5)
+  expect(store.persist.hasHydrated()).toBe(true)
+})
+
+it('복원 이벤트의 해제 함수를 호출하면 다음 복원에서는 콜백을 받지 않는다', async () => {
+  const storage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+  const store = createPersistedCounter(storage)
+  const start = vi.fn()
+  const finish = vi.fn()
+  const stopStart = store.persist.onHydrate(start)
+  const stopFinish = store.persist.onFinishHydration(finish)
+  stopStart()
+  stopFinish()
+
+  await store.persist.rehydrate()
+
+  expect(start).not.toHaveBeenCalled()
+  expect(finish).not.toHaveBeenCalled()
+  expect(store.persist.hasHydrated()).toBe(true)
+})
+
+it('ssrSafe의 서버 모드를 끄면 정상적인 상태 갱신을 그대로 허용한다', () => {
+  const store = createStore<{ count: number }>()(
+    unstable_ssrSafe(() => ({ count: 0 }), false),
+  )
+
+  store.setState({ count: 1 })
+
+  expect(store.getState().count).toBe(1)
 })

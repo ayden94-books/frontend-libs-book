@@ -1,84 +1,105 @@
-# 8장. 미들웨어의 타입 설계
+# 8장. 함수가 바꾼 API를 타입에 남기는 법
 
-## 이 장의 질문
+7장에서 redux는 API에 dispatch를 붙였고, immer는 setState가 draft 함수를 받게 했습니다. 실행 코드는 그저 속성에 함수를 대입했습니다. 그런데 사용자는 에디터에서 그 메서드를 발견하고, 액션 이름을 잘못 적었을 때 타입 오류도 받고 싶습니다. 자바스크립트의 대입 한 줄이 타입스크립트의 최종 스토어 타입까지 어떻게 전달될까요?
 
-미들웨어가 런타임에 `dispatch`를 추가하거나 `setState`의 인자를 바꾸면 TypeScript는 그 사실을 어떻게 알까. 이 장에서는 `StoreMutators`, `StoreMutatorIdentifier`, `Mutate`, `StateCreator`의 입력과 출력 mutator 목록을 읽는다. 어려운 조건부 타입을 문법별로 외우기보다 “어떤 API가 들어오고 어떤 API가 나가는가”라는 데이터 흐름으로 해석한다.
+저는 처음 `Mutate`를 읽을 때 조건부 타입의 문법부터 따라가다가 길을 잃었습니다. 그다음에는 먼저 실제 변화 하나를 골랐습니다. 기본 API에 dispatch가 추가된다는 사실입니다. 이 변화를 이름으로 등록하고 목록으로 전달한 뒤 차례대로 적용한다고 읽으니, 복잡해 보이던 타입이 런타임 코드의 기록으로 보이기 시작했습니다.
 
-6장의 로거는 2장의 학습용 `Creator<T>`만 사용했다. 그 타입은 상태가 `T`라는 사실은 표현하지만 devtools의 액션 이름 인자나 선택 구독의 추가 호출 형태를 표현하지 못한다. 7장의 실습처럼 실제 미들웨어를 합성하려면 상태 타입 외에 API의 변화도 전달해야 한다. 같은 숫자 상태라도 dispatch가 있는 스토어와 없는 스토어는 같은 API가 아니다.
+이번 장은 그 방식으로 `StoreMutators`, `Mutate`, `StateCreator`를 읽습니다. 별도의 학습용 타입 시스템을 만드는 대신 원본 미들웨어의 선언을 함께 봅니다. 테스트도 실제 `createStore`와 미들웨어를 사용하며, 타입 단언과 실행 결과를 나란히 확인합니다. 한쪽만 맞아서는 라이브러리의 약속이 완성되지 않기 때문입니다.
 
-이번 장의 산출물은 두 가지다. 하나는 API 모양을 바꾸지 않고 기존 미들웨어 정보를 보존하는 typed logger다. 다른 하나는 `label` 속성을 추가하는 작은 미들웨어다. 첫 번째는 타입 정보를 유지하는 경우를, 두 번째는 새로운 타입 정보를 등록하는 경우를 보여 준다. 둘을 나누면 logger에 불필요한 API 확장을 넣지 않아도 각 메커니즘을 설명할 수 있다.
+타입과 실행을 함께 확인하는 파일은 `labs/01-zustand/08-types/types.test.ts`입니다. `expectTypeOf`로 계산된 계약을 확인하고 같은 스토어의 액션과 구독을 실제로 실행합니다.
 
-## 상태 타입과 스토어 타입을 분리하기
+## 상태의 모양과 API의 모양은 다릅니다
 
-`T`가 `{ count: number }`라면 `StoreApi<T>`에는 `getState`, `setState`, `getInitialState`, `subscribe`가 있다. 이 네 메서드의 객체와 그 객체가 보관한 상태는 서로 다르다. `store.dispatch`를 추가해도 `getState()`의 데이터 필드가 자동으로 바뀌는 것은 아니다. 반대로 redux 미들웨어는 의도적으로 API와 상태 양쪽에 dispatch를 제공한다. 어떤 층을 확장했는지 원본을 읽어야 한다.
+먼저 두 대상을 분리해 보겠습니다. `T`가 `{ count: number }`라면 그것은 getState가 반환할 상태의 모양입니다. `StoreApi<T>`는 그 상태를 다루는 네 메서드의 모양입니다. redux가 API에 dispatch를 붙이는 것은 후자를 바꾸는 일입니다. 상태에도 dispatch를 넣는다면 그것은 또 다른 변화입니다.
 
-기본 [`StoreApi` 9~14행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L9-L14)은 아직 미들웨어를 모른다. 모든 가능한 메서드를 선택적 속성으로 미리 넣는 방식도 생각할 수 있지만, 그러면 미들웨어를 쓰지 않는 스토어에서도 `persist?`, `dispatch?`, `devtools?` 등을 매번 검사해야 한다. 사용한 조합에 따라 정확한 API 타입을 계산하는 편이 더 유용하다.
-
-이 계산을 위해 미들웨어의 변화에 이름을 붙인다. `'zustand/redux'`, `'zustand/immer'` 같은 식별자와 그 변화에 필요한 타입 인자를 튜플로 기록한다. 목록은 런타임의 플러그인 배열이 아니다. 타입 수준에서 API를 어떤 순서로 변환할지 나타내는 자료다. 실제 런타임의 함수 감싸기와 이 타입 목록이 서로 일치해야 한다.
-
-## `StoreMutators`: 이름에서 변환 결과를 찾는 표
-
-원본은 비어 있는 인터페이스를 선언한다.
-
-`sources/zustand/src/vanilla.ts` [39~41행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L39-L41)
+원본은 이 두 변화를 타입에서도 나눕니다. redux의 선언 앞부분을 보면 API에 들어갈 속성과 상태에 들어갈 속성이 따로 있습니다.
 
 ```ts
+// =======================
+// 예제 8.1: API 확장과 상태 확장을 나눕니다 (src/middleware/redux.ts 4~17행)
+// =======================
+type Write<T, U> = Omit<T, keyof U> & U
+
+type Action = { type: string }
+
+type StoreRedux<A> = {
+  dispatch: (a: A) => A
+  dispatchFromDevtools: true
+}
+
+type ReduxState<A> = {
+  dispatch: StoreRedux<A>['dispatch']
+}
+
+type WithRedux<S, A> = Write<S, StoreRedux<A>>
+```
+
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/redux.ts#L4-L17)
+
+`StoreRedux<A>`에는 dispatch와 dispatchFromDevtools가 있습니다. `ReduxState<A>`에는 dispatch만 있습니다. 상태를 읽는 소비자에게 필요한 함수와 도구가 API에서 확인하는 표식을 구분한 것입니다. 타입을 읽을 때도 `getState()`의 반환값을 바꾸는지, 스토어 객체 자체를 바꾸는지 먼저 확인해야 합니다.
+
+`WithRedux<S, A>`는 기본 스토어 타입 S에 StoreRedux를 덧붙입니다. `Write`는 같은 키를 기존 타입에서 지운 뒤 새 타입을 넣는 방식입니다. 6장의 combine에서도 보았듯이, 런타임에 속성을 덮는 결과를 단순 교차 타입보다 정확하게 표현하려는 선택입니다. 기존 속성과 새 속성의 타입을 동시에 만족시키는 것이 아니라 새 속성의 계약으로 교체합니다.
+
+모든 가능한 미들웨어 속성을 StoreApi에 선택적으로 미리 넣는 방법도 생각할 수 있습니다. 하지만 그러면 redux를 사용하지 않은 스토어에도 dispatch가 있을지 모른다는 타입이 생기고, 사용할 때마다 확인해야 합니다. 원본은 사용한 조합에 해당하는 변화만 계산해 최종 API에 반영하는 쪽을 택했습니다. 그 계산의 출발점이 이름표입니다.
+
+## 비어 있는 인터페이스가 등록표가 됩니다
+
+`vanilla.ts`에는 이상할 만큼 비어 있는 선언이 하나 있습니다.
+
+```ts
+// =======================
+// 예제 8.2: 미들웨어가 채울 변환 등록표 (src/vanilla.ts 39~41행)
+// =======================
 // eslint-disable-next-line @typescript-eslint/no-unused-vars, @typescript-eslint/no-empty-object-type
 export interface StoreMutators<S, A> {}
 export type StoreMutatorIdentifier = keyof StoreMutators<unknown, unknown>
 ```
 
-`S`는 변환 전 스토어 API 타입이고 `A`는 해당 변환이 필요로 하는 추가 정보다. 예를 들어 redux는 액션 타입이 필요하고 persist는 저장할 상태 타입이 필요하다. 모든 미들웨어가 추가 정보를 사용하는 것은 아니므로 `never` 같은 값을 넣는 경우도 있다. 비어 있는 표는 각 미들웨어 파일의 모듈 보강(module augmentation)으로 채워진다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L39-L41)
 
-`StoreMutatorIdentifier`는 그 표의 키 목록이다. 새로운 키를 등록하면 해당 이름이 식별자 유니언에 포함된다. 기본 파일이 모든 미들웨어를 직접 import할 필요는 없다. 각 모듈이 자신의 변환을 등록하며, 타입 계산은 공통 표를 통해 결과를 찾는다. 런타임 import 순서로 메서드를 자동 생성하는 기능과는 다르다. 여기서 등록하는 것은 타입 관계다.
+`StoreMutators<S, A>`는 이름에서 변환 결과를 찾는 인터페이스입니다. S는 변환 전 스토어 타입이고 A는 그 변화에 필요한 추가 타입 정보입니다. redux라면 액션 타입이 A에 들어가고, persist라면 저장할 상태 타입이 들어갑니다. 추가 정보가 필요 없는 미들웨어는 never 같은 값을 사용합니다.
 
-원본 [`redux.ts` 29~33행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/redux.ts#L29-L33)은 `'zustand/redux'` 키가 현재 API에 dispatch 관련 속성을 더한 타입을 가리키도록 한다. [`immer.ts` 14~19행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/immer.ts#L14-L19)은 `'zustand/immer'` 키를 setState 형태가 달라진 타입에 연결한다. 같은 표를 사용하지만 변환 내용은 각 미들웨어가 정의한다.
+인터페이스가 비어 있다는 것은 모든 변환을 바닐라 파일에서 직접 알지 않겠다는 뜻입니다. 각 미들웨어가 **모듈 보강(module augmentation)**으로 자기 항목을 추가합니다. 이 방식은 타입 선언을 확장하는 것이지 런타임에 플러그인을 자동 등록하는 것이 아닙니다. 자바스크립트로 출력된 뒤 이 인터페이스를 순회하는 코드는 없습니다.
 
-## 작은 API 확장을 등록하기
-
-학습용 `withLabel`은 스토어 API에 `label`을 추가한다. 상태에는 넣지 않는다. 반환된 API의 label 타입이 전달한 인자 `A`와 같아야 한다. 먼저 모듈 보강으로 이름을 등록한다.
-
-`labs/01-zustand/08-types/withLabel.ts`
+redux 파일은 자기 변환을 이렇게 등록합니다.
 
 ```ts
-declare module 'zustand/vanilla' {
+// =======================
+// 예제 8.3: redux가 자기 API 변환을 등록합니다 (src/middleware/redux.ts 28~32행)
+// =======================
+declare module '../vanilla' {
   interface StoreMutators<S, A> {
-    'book/label': Omit<S, 'label'> & { label: A }
+    'zustand/redux': WithRedux<S, A>
   }
 }
 ```
 
-`Omit<S, 'label'>`은 기존 API에 같은 이름이 있으면 제거하고 새 label 타입을 넣기 위한 표현이다. 단순히 `S & { label: A }`로 합치면 기존 label과 새로운 label 타입이 교차되어 의도하지 않은 좁은 타입이 될 수 있다. 원본의 여러 파일에 등장하는 `Write<T, U> = Omit<T, keyof U> & U`도 같은 문제를 일반화한 형태다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/redux.ts#L28-L32)
 
-모듈 경로를 `zustand/vanilla`로 적은 이유는 그 모듈에 선언된 `StoreMutators`를 보강하기 위해서다. 이름이 같은 새 인터페이스를 현재 파일에 별도로 만들면 원본 `Mutate`가 참조하는 표는 바뀌지 않는다. 타입이 어디에서 선언되었는지와 어떤 모듈을 보강하는지를 맞춰야 한다. import한 타입의 별칭만 바꾸는 것으로 같은 효과를 낼 수는 없다.
+`'zustand/redux'`라는 키를 찾으면 `WithRedux<S, A>`를 얻습니다. 앞 절에서 읽은 API 확장과 연결되었습니다. 같은 이름을 다른 곳에서 임의로 선언하는 것이 아니라, 원본 StoreMutators가 속한 모듈을 보강해야 Mutate가 같은 표를 볼 수 있습니다.
 
-실행부는 실제 속성도 추가해야 한다.
+`StoreMutatorIdentifier`는 이 등록표의 키를 모은 타입입니다. 새로운 보강이 프로그램에 포함되면 유효한 식별자에도 그 키가 들어갑니다. 그렇다고 모든 스토어에 그 API 확장이 붙는 것은 아닙니다. 사용할 수 있는 변환 이름을 아는 것과 어떤 스토어에 실제로 그 변환을 적용했는지는 다른 정보입니다. 후자는 목록에 기록됩니다.
 
-`labs/01-zustand/08-types/withLabel.ts`
+이 분리는 바닐라 본체가 모든 미들웨어 구현을 import하지 않아도 타입 확장을 표현할 수 있게 합니다. 새 미들웨어가 추가될 때마다 StoreApi의 중심 선언을 수정하는 대신 자기 파일에서 변환을 등록합니다. 확장 가능한 타입 설계가 런타임의 작은 본체 구조와 같은 방향을 향하고 있습니다.
 
-```ts
-export function withLabel<T, A>(
-  initialize: StateCreator<T, [], []>,
-  label: A,
-): StateCreator<T, [], [['book/label', A]]> {
-  return (set, get, api) => {
-    Object.assign(api, { label })
-    return initialize(set, get, api)
-  }
-}
-```
+## 튜플 하나가 변화 하나를 설명합니다
 
-반환 타입의 세 번째 인자에 출력 mutator 목록을 적었다. “이 초기화 함수를 사용해 만든 스토어에는 book/label 변환이 있다”는 정보다. 런타임은 `Object.assign`으로 그 약속을 실제로 수행한다. 타입 선언만 적고 대입을 빼면 TypeScript는 label이 있다고 믿어도 실행값은 없다. 그래서 이 실습은 타입 단언과 런타임 단언을 둘 다 포함한다.
+변화는 `[식별자, 추가 정보]` 형태의 튜플로 기록됩니다. redux라면 `['zustand/redux', Action]`입니다. 첫 원소로 등록표의 항목을 고르고, 둘째 원소로 그 항목의 A를 채웁니다. 스토어 API S에 이 변환을 적용하면 dispatch가 Action을 받고 같은 Action을 반환하는 타입이 됩니다.
 
-이 작은 withLabel은 입력과 내부 출력에 다른 mutator가 없는 제한된 버전이다. 모든 합성 형태를 지원하는 일반 미들웨어라고 선언하지 않는다. 처음부터 네 종류의 타입 매개변수와 단언을 모두 넣기보다 API 확장 등록과 실행 대입의 대응을 보여 주려는 것이다. 원본의 더 일반적인 입력-출력 목록 이동은 뒤에서 따로 읽는다.
+여러 변화는 튜플의 목록으로 이어집니다. 이 목록은 실제 미들웨어 함수를 담은 배열이 아닙니다. 타입 단계에서 어떤 순서로 API를 변환할지 나타내는 자료입니다. 실행되는 함수 중첩과 이 목록이 같은 결과를 설명해야 하지만, 실행 시점에 이 목록을 읽어 함수를 호출하지는 않습니다.
 
-## `Mutate`: 변환 목록을 차례대로 적용하기
+추가 정보 A가 왜 필요한지도 여기서 분명해집니다. dispatch라는 메서드가 있다는 사실만 알면 모든 액션을 받을 수 있는 느슨한 API가 됩니다. 실제 reducer가 받는 액션 타입을 전달해야 사용자가 올바른 액션만 보낼 수 있습니다. persist의 저장 상태나 다른 미들웨어의 메타데이터도 같은 통로를 사용할 수 있습니다.
 
-등록한 표가 있으면 목록을 순서대로 적용해야 한다. 원본 `Mutate`는 조건부 타입과 튜플 분해로 이를 수행한다.
+실습은 Mutate에 redux 튜플 하나를 넣은 타입의 dispatch를 `(action: Action) => Action`과 비교합니다. 동시에 실제 redux 스토어의 dispatch 타입도 같은지 확인하고, 실행 결과가 입력 액션과 같은 참조인지 검증합니다. 타입이 그럴듯하게 계산된다는 사실과 런타임 계약이 일치한다는 사실을 각각 확인하는 것입니다.
 
-`sources/zustand/src/vanilla.ts` [20~26행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L20-L26)
+## Mutate는 목록의 앞에서부터 적용합니다
+
+이제 그 목록을 소비하는 재귀 타입을 읽을 차례입니다.
 
 ```ts
+// =======================
+// 예제 8.4: 변환 목록을 차례로 적용하는 Mutate (src/vanilla.ts 20~26행)
+// =======================
 export type Mutate<S, Ms> = number extends Ms['length' & keyof Ms]
   ? S
   : Ms extends []
@@ -88,21 +109,36 @@ export type Mutate<S, Ms> = number extends Ms['length' & keyof Ms]
       : never
 ```
 
-빈 목록이면 현재 API 타입 `S`가 결과다. 첫 항목과 나머지가 있으면 첫 항목의 식별자 `Mi`와 인자 `Ma`를 꺼낸다. `StoreMutators<S, Ma>[Mi]`에 해당하는 결과 타입을 찾고 그것을 새로운 `S`로 삼아 나머지 `Mrs`를 재귀적으로 처리한다. 타입 수준의 왼쪽부터 접기(fold)로 읽으면 된다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L20-L26)
 
-첫 번째 분기인 `number extends Ms['length' & keyof Ms]`는 고정 길이 튜플이 아닌 일반 배열 타입을 다룬다. 튜플 길이는 0, 1, 2 같은 리터럴이지만 일반 배열 길이는 `number`다. 구체적인 항목을 차례대로 분해할 수 없는 목록에서는 원래 `S`로 돌아간다. 이 분기를 무시하고 “모든 배열을 무한히 재귀 처리한다”고 이해하면 조건부 타입의 종료 조건을 놓친다.
+가장 이해하기 쉬운 분기는 빈 목록입니다. Ms가 빈 튜플이면 변환할 일이 없으므로 S를 그대로 반환합니다. 미들웨어를 쓰지 않는 기본 스토어가 StoreApi로 남는 경우입니다. 실습에서도 빈 목록의 결과가 기본 API와 같은 타입인지 확인합니다.
 
-우리의 타입 테스트는 `Mutate<StoreApi<{ count: number }>, [['book/label', number]]>['label']`이 `number`인지 확인한다. 런타임 스토어를 만들지 않아도 타입 변환의 결과를 직접 검사할 수 있다. 별도의 테스트에서는 `createStore(withLabel(..., 'counter'))`의 `store.label`이 문자열이고 실행값도 `'counter'`인지 확인한다. 타입 계산과 구현 대입이 같은 계약을 표현하는지 두 방향에서 본다.
+그다음은 목록의 첫 원소와 나머지를 분리하는 분기입니다. Mi는 첫 변환 식별자, Ma는 그 변환의 추가 정보, Mrs는 나머지 목록입니다. `StoreMutators<S, Ma>[Mi & StoreMutatorIdentifier]`로 첫 변환을 적용하고, 그 결과를 새 S로 삼아 나머지 목록을 다시 계산합니다. 함수형 프로그래밍의 목록 접기와 닮았지만 여기서는 컴파일러가 타입을 계산합니다.
 
-변환 순서는 의미가 있다. 두 변환이 서로 다른 새 속성만 추가한다면 순서가 관찰 결과를 바꾸지 않을 수도 있다. 하지만 둘 다 `setState`를 바꾸면 앞 변환의 결과를 뒤 변환이 어떻게 보존하느냐가 중요하다. 7장에서 devtools와 Immer 순서를 확인한 이유는 런타임 경로뿐 아니라 이 타입 변환의 정보 보존에도 있다.
+두 변환을 적용한다면 기본 API에서 첫 변환 결과를 얻고, 그 결과 위에 둘째 변환을 적용합니다. 둘이 서로 다른 메서드를 바꾸면 두 변화가 함께 남을 수 있습니다. 같은 메서드의 호출 형태를 바꾸면 뒤 변환이 앞 변환의 확장 인자와 반환값을 얼마나 보존하는지가 중요합니다. 그래서 immer와 devtools의 타입은 단순히 새 setState 하나를 적는 데서 끝나지 않습니다.
 
-## `StateCreator`의 네 매개변수
+`Mi & StoreMutatorIdentifier`는 추론된 식별자가 등록표의 키라는 조건을 인덱싱에 연결합니다. `infer Mi`로 꺼냈다는 사실만으로 컴파일러가 그것을 유효한 키라고 취급할 수 있는 것은 아닙니다. 등록된 식별자와의 교차를 사용해 표를 읽을 수 있는 모양으로 제한합니다.
 
-원본 `StateCreator`는 상태 `T`, 입력 mutator 목록 `Mis`, 출력 mutator 목록 `Mos`, 실제 반환 조각 `U`를 가진다.
+마지막 never는 앞의 형태에 맞지 않는 목록을 처리합니다. 정해진 변환 튜플로 읽을 수 없는 자료를 적당히 기본 API로 돌려서 숨기지 않습니다. 다만 맨 앞에는 별도의 탈출 조건이 하나 있습니다. 길이가 고정되지 않은 배열을 만났을 때입니다.
 
-`sources/zustand/src/vanilla.ts` [28~37행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L28-L37)
+## 배열의 길이가 number라는 단서
+
+첫 조건은 `number extends Ms['length' & keyof Ms]`입니다. 낯선 문법처럼 보이지만 핵심은 길이가 구체적인 숫자 리터럴인지 일반 number인지 구분하는 것입니다. 길이가 2인 튜플과 길이를 알 수 없는 배열은 타입 계산에서 다른 자료입니다.
+
+정해진 튜플은 첫 원소를 꺼내 나머지를 줄여 갈 수 있습니다. 반면 일반 배열에는 반드시 첫 원소가 있다고 할 수 없고 길이도 알려져 있지 않습니다. 원본은 이런 배열이면 S를 그대로 반환합니다. 정보를 잃은 목록을 끝없이 분해하려고 하기보다 계산을 멈추는 조건입니다.
+
+실습은 `[StoreMutatorIdentifier, unknown][]`처럼 길이가 정해지지 않은 배열을 Mutate에 넣으면 기본 API 타입이 유지되는지 확인합니다. 이것이 임의의 미들웨어 배열을 런타임에 조합해도 정확한 API가 추론된다는 뜻은 아닙니다. 오히려 구체적인 튜플 정보가 사라지면 변환 정보를 계산할 수 없다는 경계를 보여 줍니다.
+
+그래서 미들웨어를 묶는 유틸리티를 만들 때 반환 타입을 너무 넓게 적으면 에디터에서 확장 메서드가 사라질 수 있습니다. 실제 함수는 메서드를 추가해도 타입 목록이 일반 배열로 넓어지면 계산에 필요한 순서와 항목이 남지 않습니다. 이 문제를 any로 덮기보다 어느 경계에서 튜플 정보가 사라졌는지 찾아야 합니다.
+
+## StateCreator는 입력과 출력을 함께 기록합니다
+
+미들웨어의 실행 형태는 set, get, api를 받아 상태를 반환하는 함수였습니다. 원본의 타입은 여기에 두 목록을 더합니다.
 
 ```ts
+// =======================
+// 예제 8.5: 들어오는 API와 나가는 변화를 구분하는 StateCreator (src/vanilla.ts 28~37행)
+// =======================
 export type StateCreator<
   T,
   Mis extends [StoreMutatorIdentifier, unknown][] = [],
@@ -115,107 +151,216 @@ export type StateCreator<
 ) => U) & { $$storeMutators?: Mos }
 ```
 
-`Mis`는 이 초기화 함수가 받는 API에 이미 어떤 변화가 적용되어 있다고 보는지 나타낸다. `set`, `get`, `store` 모두 `Mutate<StoreApi<T>, Mis>`에서 가져온다. Immer 안쪽의 초기화 함수는 draft 업데이트를 받을 수 있는 set을 알아야 하고, devtools 안쪽은 액션 이름을 세 번째 인자로 받을 수 있어야 한다. 입력 목록이 그 정보의 통로다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L28-L37)
 
-`Mos`는 이 초기화 함수 조합이 최종 API에 어떤 변화를 제공하는지 알린다. 함수 타입에 교차한 선택적 `$$storeMutators` 속성으로 기록한다. 이 속성은 타입 추론을 위한 표식이며 모든 미들웨어가 런타임 함수 객체에 해당 배열을 실제로 넣는 구조는 아니다. 원본의 짧은 런타임 함수들에서 그 배열이 만들어지는 곳을 찾으려 하면 길을 잃는다.
+T는 스토어의 상태 타입입니다. Mis는 이 초기화 함수에 들어오는 API가 이미 어떤 변환을 갖는지 나타내고, Mos는 이 초기화 함수를 거친 결과가 바깥에 어떤 변화를 제공하는지 나타냅니다. 이름의 s만 보고 상태 목록으로 오해하기 쉽지만 두 목록은 상태 값이 아니라 API 변환을 기록합니다.
 
-`U`는 반환하는 상태 조각이다. 기본값은 전체 상태 `T`지만 combine이나 slices 패턴에서는 더 작은 조각을 반환할 수 있다. 함수가 읽고 갱신하는 전체 상태와 지금 조립해 반환하는 조각의 타입이 다를 수 있다는 뜻이다. 이 매개변수를 상태 API 변환인 `Mos`와 혼동하지 않는다. 하나는 데이터 반환 형태이고 다른 하나는 스토어 API 변화다.
+함수 인자 세 개에 Mis가 사용되는 것을 볼 수 있습니다. 먼저 `Mutate<StoreApi<T>, Mis>`로 입력 API를 계산하고, 그 API의 setState와 getState를 각각 함수 인자 타입으로 꺼냅니다. 세 번째 인자는 계산된 API 전체입니다. 따라서 입력 변환에 devtools가 있으면 초기화 함수의 set도 액션 이름 인자를 받을 수 있습니다.
 
-`Get<T, K, F>`는 주어진 타입에 키가 있으면 그 속성 타입을, 없으면 fallback을 선택한다. 원본 [`18행`](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L18-L18)에 정의되어 있다. 여기서는 변환된 API에서 메서드 타입을 안전하게 추출하기 위해 사용한다. 미들웨어가 setState의 오버로드를 바꾸면 초기화 함수의 첫 인자에도 그 변경이 반영된다.
+`Get<T, K, F>`는 키가 존재할 때 해당 속성을, 아니면 fallback을 고르는 보조 타입입니다. 여기서는 fallback으로 never를 사용합니다. API를 변환한 뒤에도 필요한 메서드를 꺼낼 수 있는지 타입으로 표현하는 것입니다. SetStateInternal을 무조건 재사용하면 앞 미들웨어가 확장한 호출 형태를 잃기 때문에 변환된 API에서 다시 읽습니다.
 
-## 미들웨어의 입력과 출력 목록이 이동하는 이유
+네 번째 타입 인자 U는 초기화 함수의 실제 반환 타입입니다. 기본값은 T지만 combine처럼 일부 추가 상태를 만드는 함수에는 다른 반환 타입을 표현할 수 있습니다. 전체 스토어를 읽는 입력 타입과 이 함수가 새로 만들어 반환하는 조각의 타입을 분리하는 장치입니다. 모든 StateCreator가 항상 전체 상태 T를 직접 반환한다고 고정하면 상태 조립 패턴을 표현하기 어려워집니다.
 
-원본 subscribeWithSelector 타입을 예로 들면, 안쪽 초기화 함수는 입력 목록 끝에 선택 구독 변환이 포함된 API를 받는다. 바깥으로 반환하는 초기화 함수는 그 요구를 자신의 입력에서 제거하고 출력 목록 앞에 변환을 추가한다. “내가 이 기능을 설치하므로 안쪽은 사용할 수 있고, 최종 스토어에도 이 기능이 생긴다”는 관계를 표현한다.
+함수 타입 뒤에 붙은 `$$storeMutators?: Mos`는 출력 목록을 타입에 전달하는 선택적 속성입니다. 원본 실행 코드가 이 이름의 배열을 생성해서 저장하지는 않습니다. 실제 초기화 함수에 이 속성이 없더라도 타입 관계를 통해 목록을 추론할 수 있습니다. 실습은 devtools 입력 타입을 가진 함수에 런타임으로 이 속성이 없다는 점도 확인합니다.
 
-원본 [`subscribeWithSelector.ts` 3~13행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/subscribeWithSelector.ts#L3-L13)의 타입 선언을 런타임과 함께 읽으면 이해하기 쉽다. 런타임은 `api.subscribe`를 교체한 뒤 안쪽 함수를 실행한다. 타입은 안쪽 함수가 교체된 subscribe를 받는다고 표현한다. 생성이 끝난 반환 API에도 그 subscribe가 남으므로 출력 목록에 등록한다.
+## devtools는 안쪽에 필요한 계약을 공급합니다
 
-이를 입력 목록은 “이전에 실행된 미들웨어”, 출력 목록은 “나중에 실행될 미들웨어”라고 단순한 시간 순서로 번역하면 복잡한 합성에서 혼동할 수 있다. 목록은 타입이 요구하고 제공하는 API의 관계다. 실제 초기화와 업데이트의 실행 순서는 6장에서 구분한 대로 따로 추적해야 한다.
-
-최상위 [`createStore` 타입 43~50행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L43-L50)은 입력 mutator 목록이 빈 초기화 함수를 받고 출력 `Mos`를 `StoreApi<T>`에 적용해 반환한다. 기본 생성 함수가 제공하는 것은 기본 API이므로 아직 요구된 확장이 남아 있어서는 안 된다. 각 미들웨어가 자기 확장을 설치하면서 그 요구를 충족하고 최종 출력 목록을 남기는 구조다.
-
-## API를 바꾸지 않는 로거의 타입
-
-로거는 관찰을 추가하지만 스토어에 새 메서드를 넣지 않는다. 따라서 입력과 출력 mutator 목록을 그대로 보존하면 된다. 상태 타입만 유지하고 목록을 빈 배열로 덮어쓰면 선택 구독이나 devtools 정보가 사라진다.
-
-`labs/01-zustand/08-types/typedLogger.ts`
+두 목록의 방향은 실제 미들웨어 선언에 넣어 보면 이해하기 쉽습니다.
 
 ```ts
-export type Logger = <
+// =======================
+// 예제 8.6: devtools 입력 요구와 출력 기록 (src/middleware/devtools.ts 91~104행)
+// =======================
+type Devtools = <
   T,
-  Mis extends [StoreMutatorIdentifier, unknown][] = [],
-  Mos extends [StoreMutatorIdentifier, unknown][] = [],
+  Mps extends [StoreMutatorIdentifier, unknown][] = [],
+  Mcs extends [StoreMutatorIdentifier, unknown][] = [],
+  U = T,
 >(
-  initialize: StateCreator<T, Mis, Mos>,
-  write: (state: T) => void,
-) => StateCreator<T, Mis, Mos>
+  initializer: StateCreator<T, [...Mps, ['zustand/devtools', never]], Mcs, U>,
+  devtoolsOptions?: DevtoolsOptions,
+) => StateCreator<T, Mps, [['zustand/devtools', never], ...Mcs], U>
+
+type DevtoolsImpl = <T>(
+  storeInitializer: StateCreator<T, [], []>,
+  devtoolsOptions?: DevtoolsOptions,
+) => StateCreator<T, [], []>
 ```
 
-이 서명은 “어떤 목록을 받든 그대로 돌려준다”는 약속이다. logger 자체의 식별자를 `StoreMutators`에 등록하지 않는 이유도 API 모양을 바꾸지 않기 때문이다. 로그를 출력한다는 런타임 부수 효과가 존재한다는 사실만으로 mutator 항목이 필요한 것은 아니다. 타입 수준에서 스토어 계약이 바뀌는지가 기준이다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/devtools.ts#L91-L104)
 
-실행 구현은 기본 API에 대해 작성하고, 공개 타입에서 목록 보존 관계를 표현한다. 원본 가이드의 logger 예제도 구현 타입과 공개 타입을 나누는 방식을 사용한다. 여기서는 출력 함수를 인자로 받아 테스트가 실제 상태 기록을 관찰하게 한다.
+initializer의 입력 목록에는 `[...Mps, ['zustand/devtools', never]]`가 들어갑니다. 안쪽 초기화 함수는 devtools가 확장한 set을 받으며 작성될 수 있다는 뜻입니다. 실제 런타임에서도 devtools는 api.setState를 감싼 뒤 그 함수를 fn에 전달했습니다. 타입과 실행 경로가 대응합니다.
 
-`labs/01-zustand/08-types/typedLogger.ts`
+반환한 StateCreator의 입력 목록은 Mps입니다. devtools 래퍼 자신은 그 확장을 바깥에서 미리 받을 필요가 없습니다. 자신이 만들어 안쪽에 공급하기 때문입니다. 대신 출력 목록에는 자기 변환을 앞에 넣어 `[['zustand/devtools', never], ...Mcs]`로 기록합니다. 최종 생성기가 이 함수를 사용한 스토어의 공개 API에도 확장된 setState가 남는다는 설명입니다.
+
+이를 ‘입력에서 하나를 빼 출력에 하나를 더한다’고 외울 수도 있지만, 왜 그런지 알아야 순서를 읽을 수 있습니다. 바깥에서 받은 기본 API를 래퍼가 바꾸어 안쪽에 제공하고, 그 변경 사실을 바깥 결과 타입에 알립니다. 안쪽 함수의 요구와 바깥에서 보이는 결과를 동시에 맞추기 때문에 목록이 두 개입니다.
+
+실습은 초기화 함수의 타입을 `StateCreator<Counter, [['zustand/devtools', never]], []>`로 명시합니다. 그 함수 안의 set은 세 번째 액션 이름을 받습니다. 이를 실제 devtools로 감싼 뒤 createStore에 넣으면 초기화 함수의 요구가 충족됩니다. 확장 프로그램은 비활성화해 타입 계약과 기본 상태 갱신을 확인하고, 실제 메시지 전송은 7장의 연결 테스트가 맡습니다.
+
+## 선언 보강은 메서드별 변환으로 이어집니다
+
+subscribeWithSelector의 보강은 같은 표에서 다른 변환을 고릅니다.
 
 ```ts
-function loggerImpl<T>(
-  initialize: StateCreator<T, [], []>,
-  write: (state: T) => void,
-): StateCreator<T, [], []> {
-  return (set, get, api) => {
-    const loggedSet: typeof set = (...args) => {
-      const result = set(...(args as Parameters<typeof set>))
-      write(get())
-      return result
-    }
-    const originalSetState = api.setState
-    api.setState = (...args) => {
-      const result = originalSetState(...(args as Parameters<typeof originalSetState>))
-      write(api.getState())
-      return result
-    }
-    return initialize(loggedSet, get, api)
+// =======================
+// 예제 8.7: 선택 구독의 확장 계약 (src/middleware/subscribeWithSelector.ts 17~40행)
+// =======================
+type WithSelectorSubscribe<S> = S extends { getState: () => infer T }
+  ? Write<S, StoreSubscribeWithSelector<T>>
+  : never
+
+declare module '../vanilla' {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  interface StoreMutators<S, A> {
+    ['zustand/subscribeWithSelector']: WithSelectorSubscribe<S>
   }
 }
 
-export const typedLogger = loggerImpl as Logger
+type StoreSubscribeWithSelector<T> = {
+  subscribe: {
+    (listener: (selectedState: T, previousSelectedState: T) => void): () => void
+    <U>(
+      selector: (state: T) => U,
+      listener: (selectedState: U, previousSelectedState: U) => void,
+      options?: {
+        equalityFn?: (a: U, b: U) => boolean
+        fireImmediately?: boolean
+      },
+    ): () => void
+  }
+}
 ```
 
-이 구현은 인자 목록을 모두 전달하고 반환값도 그대로 돌려준다. 6장의 로거가 기본 두 인자를 명시적으로 분기했던 것과 차이가 있다. 미들웨어가 세 번째 액션 이름이나 저장 결과 반환값을 추가해도 런타임 forwarding 경로에서 버리지 않으려는 것이다. TypeScript의 `Parameters` 단언은 오버로드된 함수의 인자 전달을 표현하는 좁은 위치에 있다.
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/subscribeWithSelector.ts#L17-L40)
 
-단언이 들어 있다는 사실을 숨기지 않는다. TypeScript가 모든 가능한 mutator 변환에 대해 구현의 일반성을 직접 증명하는 것은 아니다. 공개 `Logger`와 기본 구현을 연결하는 경계에서 작성자가 정보 보존을 약속한다. 그러므로 실제로 인자 하나를 빼거나 반환값을 잃어버리면 타입 선언만 그럴듯해도 계약은 깨진다. 단언을 작성할 때는 무엇을 보존하는지 실행 테스트와 함께 설명해야 한다.
+먼저 S의 getState에서 T를 추론합니다. 그리고 기존 API에서 subscribe를 새 StoreSubscribeWithSelector로 바꿉니다. 새 subscribe에는 전체 상태 리스너만 받는 오버로드와 셀렉터, 리스너, 옵션을 받는 오버로드가 함께 있습니다. 런타임에서 두 번째 리스너의 존재를 보고 분기하던 코드가 타입에서는 두 호출 모양으로 표현됩니다.
 
-또한 `Parameters`는 오버로드 전체의 의미를 완벽하게 하나의 튜플로 합성하는 도구가 아니다. 이 구현에서는 이미 타입이 맞는 공개 호출의 실제 인자들을 변경하지 않고 그대로 전달한다는 점이 핵심이다. 외부에서 받은 임의 배열을 이 타입으로 단언해 유효한 호출처럼 만드는 용도로 확장하면 안전성 근거가 사라진다.
+이 변환은 상태 자체를 바꾸지 않습니다. getState의 반환값에 새로운 필드를 더하지 않고, 구독의 호출 계약만 늘립니다. 같은 count 상태라도 이 미들웨어를 쓴 API는 선택 구독이 가능하고 기본 API는 그렇지 않습니다. 상태 타입만으로 스토어의 모든 능력을 표현할 수 없다는 첫 절의 질문으로 돌아옵니다.
 
-## 타입과 런타임을 같이 검증하기
+실습은 subscribeWithSelector가 반환한 초기화 함수의 Mos에 해당 변환이 남는지 확인합니다. 그리고 createStore가 만든 API로 숫자 선택 구독을 등록해 실제 알림을 받습니다. 타입 테스트만 있으면 선언과 실행의 어긋남을 놓칠 수 있고, 실행 테스트만 있으면 타입 추론이 깨진 것을 놓칠 수 있습니다. 둘이 같은 사용 예를 통과해야 합니다.
 
-첫 테스트는 숫자와 증가 액션을 가진 스토어에 typedLogger를 붙인다. 내부 액션과 외부 setState가 각각 기록되고 `getState()`의 타입이 `Counter`인지 확인한다. 두 번째는 logger 바깥 타입이 `subscribeWithSelector`의 출력 목록을 보존하는지 검사한다. 생성된 스토어에서 선택자와 리스너 두 인자를 가진 subscribe가 타입 검사되고 실제로 선택 값 1을 통지해야 한다.
+redux의 A가 액션 타입이었던 것과 달리 이 변환은 추가 타입 인자 A를 쓰지 않습니다. 선택 결과 U는 subscribe를 호출할 때마다 셀렉터에서 추론되기 때문입니다. 각 변환이 같은 등록표 규약을 따르면서도 필요한 정보의 위치는 다릅니다. never라는 자리를 실제 값이 없다는 런타임 표식으로 해석하지 않아야 합니다.
 
-세 번째는 devtools가 바깥에서 제공한 입력 set 타입을 logger 안쪽까지 전달하는지 확인한다. 초기화 함수 안에서 세 번째 인자로 `'counter/increment'`를 넘기고 외부 API에서도 이름을 넘긴다. devtools 연결은 이 테스트에서 비활성화했으므로 확장 프로그램의 전송을 검증하는 것이 아니라 타입 합성과 로그 실행을 검증한다. 실제 액션 이름 전송은 7장의 가짜 연결 테스트가 맡는다.
+## setState의 오버로드를 잃지 않는 것이 어렵습니다
 
-네 번째는 `withLabel`의 타입 계산과 실제 속성을 함께 확인한다. label이 타입에는 있는데 실행값이 없거나, 실행값은 있는데 공개 타입에 없다면 둘 중 하나가 실패한다. 이는 “tsc가 통과했으므로 런타임 확장도 맞다”와 “런타임 테스트가 통과했으므로 타입도 맞다”라는 두 가지 잘못된 결론을 피하기 위한 구성이다.
+기본 setState에는 부분 갱신과 전체 교체의 두 호출 모양이 있습니다. 미들웨어가 새로운 문법을 추가할 때도 이 둘의 구분을 유지해야 합니다. devtools는 기존의 두 오버로드를 각각 추론합니다.
 
-원본 [`tests/middlewareTypes.test.tsx` 1~41행](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/tests/middlewareTypes.test.tsx#L1-L41)도 사용자 정의 mutator 등록을 테스트용 타입으로 선언한다. 이후 각 미들웨어와 조합의 API를 검사한다. 우리 실습은 모든 조합을 복제하지 않고 logger가 보존해야 하는 입력과 출력 목록, 새 label 변환이라는 세 경계에 집중한다.
+```ts
+// =======================
+// 예제 8.8: 기존 호출 형태에 액션 인자를 더합니다 (src/middleware/devtools.ts 68~82행)
+// =======================
+type StoreDevtools<S> = S extends {
+  setState: {
+    // capture both overloads of setState
+    (...args: infer Sa1): infer Sr1
+    (...args: infer Sa2): infer Sr2
+  }
+}
+  ? {
+      setState(...args: [...args: TakeTwo<Sa1>, action?: Action]): Sr1
+      setState(...args: [...args: TakeTwo<Sa2>, action?: Action]): Sr2
+      devtools: {
+        cleanup: () => void
+      }
+    }
+  : never
+```
 
-## 커리 호출과 다시 연결하기
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/devtools.ts#L68-L82)
 
-3장에서 `create<T>()(...)`는 상태 타입을 먼저 정하고 나머지 추론을 다음 호출에 남기는 형태라고 설명했다. 이제 그 “나머지”가 구체적으로 보인다. 초기화 함수 조합이 가진 출력 `Mos`를 바탕으로 반환 API를 계산해야 한다. 사람이 상태 `T`만 명시하면서 미들웨어 목록을 직접 적지 않아도 되게 호출 경계를 나눈 것이다.
+Sa1과 Sa2는 각 오버로드의 인자 목록이고 Sr1과 Sr2는 반환 타입입니다. TakeTwo는 앞의 두 인자를 남기고, 그 뒤에 선택적인 액션 인자를 붙입니다. 반환 타입도 그대로 전달합니다. 미들웨어가 상태 갱신 앞뒤에서 다른 일을 하더라도 사용자에게 약속한 반환 경로를 함부로 void로 바꾸지 않으려는 설계입니다.
 
-모든 mutator 목록을 사람이 직접 적을 수도 있지만 실제 조합과 목록이 어긋날 위험이 있다. 구현에서 미들웨어를 추가하거나 순서를 바꿨는데 타입 목록을 같이 수정하지 않으면 타입과 런타임이 갈라진다. 가능한 곳에서는 초기화 함수의 타입에서 추론하게 하고, 사용자 정의 미들웨어를 작성하는 경계에서만 변환 관계를 정확히 표현하는 편이 관리하기 쉽다.
+immer는 반대 방향의 변환이 필요합니다. 앞의 업데이트 인자를 draft 함수까지 받도록 바꾸되, 뒤의 추가 인자들은 보존해야 합니다. 이를 위해 SkipTwo로 뒤쪽 인자 목록을 얻습니다. 전체 교체 여부에 따른 두 오버로드도 유지합니다.
 
-타입 오류가 길게 나올 때도 목록을 중심으로 읽으면 원인을 좁힐 수 있다. 상태 데이터 자체가 틀렸는지, 입력 set에 필요한 기능이 없는지, 출력 API 확장을 잃었는지 나눈다. 오류를 없애려고 전체 결과를 `StoreApi<T>`로 단언하면 확장 정보를 지워 버릴 수 있다. `any`로 덮는 대신 어느 목록이 어느 경계에서 달라졌는지 확인한다.
+```ts
+// =======================
+// 예제 8.9: immer가 입력 문법과 나머지 인자를 함께 보존합니다 (src/middleware/immer.ts 40~67행)
+// =======================
+type StoreImmer<S> = S extends {
+  setState: infer SetState
+}
+  ? SetState extends {
+      (...args: infer A1): infer Sr1
+      (...args: infer A2): infer Sr2
+    }
+    ? {
+        // Ideally, we would want to infer the `nextStateOrUpdater` `T` type from the
+        // `A1` type, but this is infeasible since it is an intersection with
+        // a partial type.
+        setState(
+          nextStateOrUpdater:
+            | SetStateType<A2>
+            | Partial<SetStateType<A2>>
+            | ((state: Draft<SetStateType<A2>>) => void),
+          shouldReplace?: false,
+          ...args: SkipTwo<A1>
+        ): Sr1
+        setState(
+          nextStateOrUpdater:
+            SetStateType<A2> | ((state: Draft<SetStateType<A2>>) => void),
+          shouldReplace: true,
+          ...args: SkipTwo<A2>
+        ): Sr2
+      }
+    : never
+  : never
+```
 
-## 원본과의 차이
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/middleware/immer.ts#L40-L67)
 
-- typedLogger는 API 형태를 유지하는 미들웨어다. 로그 기능 자체를 새로운 mutator로 등록하지 않는다.
-- withLabel은 기본 초기화 함수에 새 속성을 추가하는 제한된 예제다. 원본 미들웨어처럼 임의의 앞뒤 mutator 목록을 모두 받는 범용 형태로 확장하지 않았다.
-- 구현과 공개 타입을 연결하는 단언은 남아 있다. 이를 타입 시스템의 완전한 증명으로 포장하지 않고 인자와 반환값 보존 테스트로 보완했다.
-- 실습은 대표적인 입력 mutator, 출력 mutator, 사용자 모듈 보강을 검사한다. 가능한 모든 미들웨어 순열의 타입 호환성을 증명하지 않는다.
+주석은 부분 타입과의 교차 때문에 첫 오버로드에서 상태 T를 추론하기 어렵다고 설명합니다. 그래서 전체 교체 쪽 입력에서 함수형 갱신을 제외한 상태 타입을 얻고 이를 부분 갱신과 draft의 기반으로 사용합니다. 타입 코드가 길어진 이유는 문법을 복잡하게 만들고 싶어서가 아니라 기존 오버로드의 의미를 잃지 않으려는 데 있습니다.
 
-## 정리와 연습 문제
+앞의 두 인자를 바꾸면서 뒤의 devtools 액션 이름을 보존하려면 타입 변환도 인자 목록을 다뤄야 합니다. 실행 코드의 `...args`가 그 정보를 통과시키고, 타입의 `SkipTwo`가 같은 사실을 표현합니다. 한쪽만 고치면 실제로는 인자를 전달하지만 타입이 막거나, 타입은 허용하지만 런타임에서 메타데이터가 사라질 수 있습니다.
 
-`StoreMutators`는 변환 이름의 표이고 `Mutate`는 그 표를 순서대로 적용한다. `StateCreator`의 입력 목록은 초기화 함수가 사용할 API를, 출력 목록은 최종 스토어에 제공할 API 변화를 표현한다. 미들웨어의 타입은 런타임 감싸기의 설명서다. 둘이 같은 계약을 말하는지 타입 검사와 실행 테스트를 함께 사용해야 한다.
+실습은 `devtools(immer(initializer))`로 합성하고 내부 액션과 외부 API 모두 draft 함수와 액션 이름을 함께 사용합니다. 최종 숫자와 초기 상태 보존도 확인합니다. 이 테스트가 모든 미들웨어 순서를 보증하지는 않습니다. 여기서 읽은 실제 조합의 타입 전달과 실행 경로를 확인하는 것입니다.
 
-1. withLabel에 숫자와 객체 label을 각각 전달하고 반환 API 타입이 어떻게 달라지는지 확인하라. 해답 방향은 상태 데이터 타입과 label 인자 타입을 독립적으로 추론하는 것이다.
-2. typedLogger의 공개 타입에서 `Mos`를 빈 배열로 바꾸면 선택 구독 테스트의 어떤 부분이 깨지는지 설명하라. 해답 방향은 출력 API 확장이 사라지는 지점을 찾는 것이다.
-3. logger가 반환값을 전달하지 않는다면 저장 결과를 반환하는 미들웨어와 합성할 때 어떤 계약이 깨지는지 설명하라. 해답 방향은 상태값 기록과 함수 반환값 보존이 별개의 책임이라는 점을 확인하는 것이다.
-4. withLabel을 다른 출력 mutator와 합성할 수 있도록 확장해 보라. 해답 방향은 기존 목록을 지우지 않고 새 변환을 추가하며, 실제 API 대입과 입력 함수의 타입이 일치하게 만드는 것이다.
+## createStore가 마지막 목록을 적용합니다
+
+미들웨어가 출력 목록을 남겼다면 생성기는 그것을 최종 API에 적용해야 합니다.
+
+```ts
+// =======================
+// 예제 8.10: 생성 결과에 출력 변환을 적용하는 CreateStore (src/vanilla.ts 43~51행)
+// =======================
+type CreateStore = {
+  <T, Mos extends [StoreMutatorIdentifier, unknown][] = []>(
+    initializer: StateCreator<T, [], Mos>,
+  ): Mutate<StoreApi<T>, Mos>
+
+  <T>(): <Mos extends [StoreMutatorIdentifier, unknown][] = []>(
+    initializer: StateCreator<T, [], Mos>,
+  ) => Mutate<StoreApi<T>, Mos>
+}
+```
+
+[원본 보기](https://github.com/pmndrs/zustand/blob/2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4/src/vanilla.ts#L43-L51)
+
+initializer의 입력 목록은 빈 목록이고 출력 목록은 Mos입니다. 바닐라 생성기가 처음 제공하는 API는 기본 StoreApi이므로, 바깥 초기화 함수는 아직 충족되지 않은 입력 변환을 요구해서는 안 됩니다. 실제 필요한 확장은 내부 미들웨어 래퍼들이 제공해야 합니다. 최종 반환 타입은 `Mutate<StoreApi<T>, Mos>`입니다.
+
+이제 빈 입력 목록과 복잡한 출력 목록이 동시에 있는 이유를 설명할 수 있습니다. 생성기는 기본 API로 시작하지만 초기화 함수를 실행하는 동안 미들웨어가 속성과 호출 형태를 바꾸었을 수 있습니다. 그 결과를 정확히 돌려주려면 출력 목록을 적용해야 합니다. 기본 입력과 확장된 출력이 다른 것은 오류가 아니라 미들웨어의 역할입니다.
+
+아래 오버로드는 상태 타입 T를 먼저 지정하는 커링된 형태입니다. 첫 호출에서 T를 정하고, 다음 호출에서는 Mos를 초기화 함수에서 추론합니다. 사용자가 상태 타입을 적는 순간 미들웨어 목록까지 빈 목록으로 고정해 버리지 않도록 추론 단계를 나눈 것입니다. 실행 시점에는 인자가 없으면 구현 함수를 반환하는 간단한 분기였지만, 타입 수준의 목적은 이 분리입니다.
+
+리액트의 create도 같은 Mutate 결과를 UseBoundStore로 감쌉니다. 따라서 타입 변화는 바닐라 API에만 남는 것이 아니라 바운드 훅의 속성 메서드에도 전달됩니다. state를 선택하는 호출 타입과 확장된 API 타입을 교차한다는 3장의 선언이 여기서 완성됩니다.
+
+## 타입 계산이 실행을 대신하지는 않습니다
+
+마지막으로 한계를 분명히 두겠습니다. StoreMutators에 메서드가 있다고 선언해도 런타임 객체에 함수가 생기는 것은 아닙니다. 실제 미들웨어가 해당 속성을 대입해야 합니다. 반대로 런타임에 대입만 해 두고 출력 목록을 전달하지 않으면 타입 사용자는 그 능력을 알 수 없습니다. 두 층은 서로 대응해야 하지만 서로를 자동으로 생성하지 않습니다.
+
+원본 파일 끝에 보이는 구현 함수와 공개 타입 사이의 단언도 이 경계에 있습니다. 내부 구현은 기본 StateCreator 형태로 작성하고, 공개 타입에서는 다양한 입력과 출력 목록을 표현합니다. 단언이 있다는 이유로 모든 조합이 저절로 안전하다고 볼 수 없습니다. 원본의 middlewareTypes 테스트가 여러 미들웨어 조합을 반복해서 작성하는 이유입니다.
+
+이 장의 실습은 임의의 사용자 미들웨어를 추가하지 않고 실제 공개 API를 사용합니다. 타입 계산을 설명하려고 런타임에 없는 메서드를 선언하는 예제를 중심에 놓으면, 독자는 선언만으로 동작이 만들어진다고 오해할 수 있습니다. 실제 redux, 선택 구독, immer와 devtools의 변화를 먼저 보고 그 변화를 설명하는 타입을 확인하는 순서가 더 분명합니다.
+
+타입 검사는 테스트 실행과 별도로 `tsc --noEmit`으로 수행합니다. Vitest가 테스트 파일을 실행할 수 있다는 사실만으로 모든 타입 관계가 검증된 것은 아닙니다. 반대로 tsc가 통과해도 dispatch의 반환 참조나 draft의 이전 상태 보존은 실행해야 알 수 있습니다. 두 검증이 서로 다른 약속을 확인한다는 점까지 포함해 타입 설계를 읽어야 합니다.
+
+## 정리하면
+
+- StoreMutators는 식별자에서 API 변환 결과를 찾는 타입 등록표이며 각 미들웨어가 모듈 보강으로 채웁니다.
+- Mutate는 구체적인 튜플 목록을 앞에서부터 적용합니다. 빈 목록은 그대로 반환하고 길이가 넓어진 배열에서는 계산을 멈춥니다.
+- StateCreator의 Mis는 안쪽 함수가 받는 API, Mos는 바깥으로 전달할 변화를 설명합니다.
+- 미들웨어는 자기 확장을 안쪽에 제공하고 출력 목록에 기록합니다. createStore는 그 목록으로 최종 API를 계산합니다.
+- 오버로드, 추가 인자, 반환 타입을 보존해야 다른 미들웨어의 계약도 남습니다. 타입 검증과 실행 검증은 둘 다 필요합니다.
+
+제가 이 타입들에서 배운 것은 복잡한 선언도 실제 변화 하나를 기준으로 읽으면 길을 찾을 수 있다는 점입니다. 먼저 어떤 메서드가 어떻게 바뀌는지 보고, 그 기록이 어디에서 들어오고 나가는지 따라가면 됩니다. 타입은 실행 코드 위에 놓인 별도의 수수께끼가 아니라 실행 코드가 약속한 결과를 사용자에게 전달하는 언어입니다.
+
+다음 장에서는 가장 많은 시간의 경계를 가진 persist를 읽습니다. 저장할 상태의 타입과 현재 메모리 상태가 왜 다를 수 있는지, 문자열 저장소에서 돌아온 값이 어떤 규칙으로 다시 상태가 되는지 살펴보겠습니다.
