@@ -1,199 +1,451 @@
-# 9장. 지시문으로 사용자 CSS와 컴파일러 연결하기
+# 9장. 지시문은 같은 컴파일러를 다른 의도로 부릅니다
 
-## 이 장의 질문
+소스에서 우연히 발견한 `missing`은 무시할 수 있는데, `@apply missing`은 왜 오류일까요? 저는 이 차이를 처음에는 오류 처리의 불일치로 보았습니다. 그러나 호출 경로를 따라가 보니 같은 후보 생성 함수를 쓰면서도 호출자의 의도가 달랐습니다. 앞의 단어는 클래스일 가능성이 있는 문자열이고, 뒤의 단어는 작성자가 반드시 펼쳐 달라고 요구한 이름입니다.
 
-사용자가 정의한 유틸리티를 다른 유틸리티에서 적용할 수 있게 하려면 등록과 확장을 어떤 순서로 수행해야 하는가. 이 장에서는 정적 `@utility`와 `@apply`를 구현하고, 앞으로 정의된 이름과 순환 의존성을 처리한다. 원본의 `@variant`, `@custom-variant`, `@source`가 같은 at-rule 모양을 쓰더라도 서로 다른 단계에 속한다는 점도 정리한다.
+이 부의 마지막 장에서는 `@utility`, `@apply`, `@custom-variant`, `@variant`, `@source`를 읽습니다. 각각 별개의 문자열 치환 기능으로 보기보다, 지금까지 본 디자인 시스템과 AST 생성 경로에 어떤 정보를 더하는지 따라가겠습니다. 특히 정의를 먼저 모으고, 의존성을 정렬하고, 마지막에 사용 위치로 옮기는 순서에 주목합니다.
 
-앞 장까지의 컴파일러는 내장 유틸리티를 알고 있었다. 실제 작성자는 반복되는 선언 묶음을 직접 이름 붙이고 일반 CSS에서 그 묶음을 사용하고 싶을 수 있다. 이 기능을 단순한 텍스트 복사로 구현하면 정의 순서, 중첩 규칙, 공유 AST, 순환 참조 문제가 한꺼번에 나타난다.
+## 지시문을 만났다고 즉시 출력하지 않습니다
 
-## 지시문마다 바꾸는 대상이 다르다
-
-`@theme`는 이름 해석 환경을 바꾼다. `@utility`는 유틸리티 등록소를 바꾼다. `@apply`는 현재 CSS 트리의 내용을 바꾼다. `@variant`는 기존 변형을 현재 CSS에 적용하고, `@custom-variant`는 변형 등록소에 새 이름을 추가한다. `@source`는 소스 탐색이나 강제 후보 목록에 필요한 정보를 제공한다.
-
-모두 `@`로 시작한다는 이유로 같은 처리 순서에 넣으면 안 된다. 사용하는 이름이 먼저 등록되어야 하는 경우가 있고, 일반 CSS로 출력하지 않고 메타데이터로 반환해야 하는 경우도 있다. 지시문의 이름보다 무엇을 변경하는지 먼저 분류하는 편이 구조를 이해하기 쉽다.
-
-실습은 `@theme`와 `@tailwind utilities` 외에 정적 `@utility`, `@apply`를 구현한다. 나머지 Tailwind 전용 지시문은 지원하지 않는다고 명시적으로 거절한다. CSS의 일반적인 `@media`, `@layer`까지 모두 거절하는 것은 아니다. 학습용 컴파일러가 해석해야 하는 지시문과 브라우저로 보낼 일반 규칙을 구분한다.
-
-## @utility는 등록이지 즉시 출력이 아니다
-
-`@utility badge`에 선언을 적었다고 모든 빌드에서 `.badge`를 반드시 출력하는 모델을 만들지는 않는다. 정의는 등록소에 보관하고 후보가 필요하거나 `@apply`에서 참조할 때 해당 내용을 사용한다. 정의와 사용을 분리하는 것이 유틸리티 생성 모델과 맞는다.
-
-실습은 최상위 `@utility`만 허용하고 이름이 비어 있거나 잘못된 형태이거나 본문이 비어 있으면 오류를 낸다. 함수형 이름의 `-*`는 지원하지 않는다. 같은 사용자 정의 이름을 두 번 등록하면 중복 오류를 낸다.
-
-원본의 [`index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L212-L249)는 중첩과 빈 본문을 거절하고 `createCssUtility`로 등록 함수를 만든다. 사용자에게 보여 줄 오류도 이름이 함수형 패턴처럼 보이는지에 따라 나누어 만든다. 등록 전에 입력 계약을 확인하는 경계다.
-
-원본의 [`정적 사용자 유틸리티 등록`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utilities.ts#L6426-L6437)은 본문의 노드를 복사해서 반환하는 함수를 등록한다. 원본 등록소는 같은 이름 아래 여러 항목을 둘 수 있으므로 실습의 중복 거절 정책과 다르다. 여기서는 하나의 이름에 하나의 본문이라는 단순한 계약을 선택한다.
-
-사용자 유틸리티를 내장과 별개의 출력 경로로 만들 필요는 없다. 같은 등록소에 정적 생성 함수를 넣으면 후보 파서가 이름을 알고, 공통 컴파일러가 중요 표시와 변형을 적용할 수 있다. `hover:badge`와 `badge!`가 별도의 지시문 문법 없이 동작하는 이유다.
-
-## 정의를 모두 모은 다음 사용을 처리한다
-
-CSS를 위에서 아래로 한 번 읽으면서 `@apply badge`를 즉시 펼친다고 하자. 뒤쪽에 `@utility badge`가 있으면 아직 등록되지 않았으므로 실패한다. 사용 위치가 정의 위치보다 앞이라는 이유만으로 오류가 나는 불필요한 제약이 생긴다.
-
-실습은 두 단계로 처리한다. 먼저 모든 사용자 정의 유틸리티 본문을 Map에 모은다. 다음으로 그 이름들을 디자인 시스템의 정적 등록소에 등록한다. 등록 함수는 호출될 때 본문의 `@apply`를 확장한다. 이 시점에는 모든 이름이 등록되어 있으므로 앞선 참조를 해결할 수 있다.
-
-`labs/04-tailwindcss/compiler/compile.ts`의 등록 부분이다.
+`index.ts`는 `@utility`를 만나면 중첩 여부와 내용의 존재를 먼저 확인합니다. CSS 규칙 안에 어디든 정의를 허용하면 등록의 범위와 시점을 별도로 정해야 합니다. 원본은 최상위 정의라는 계약을 둡니다.
 
 ```ts
-  const design = new DesignSystem(theme)
-  for (const [name, body] of custom) {
-    design.utilities.static.set(name, () => expandApply(body, design))
+// =======================
+// 예제 9.1: 사용자 유틸리티의 정의 위치와 내용 확인 (packages/tailwindcss/src/index.ts 224~236행)
+// =======================
+    if (node.name === '@utility') {
+      if (ctx.parent !== null) {
+        throw new Error('`@utility` cannot be nested.')
+      }
+
+      if (node.nodes.length === 0) {
+        throw new Error(
+          `\`@utility ${node.params}\` is empty. Utilities should include at least one property.`,
+        )
+      }
+
+      let utility = createCssUtility(node)
+      if (utility === null) {
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L224-L236)
+
+비어 있는 정의도 거절합니다. 이름만 등록하고 실제 선언이 하나도 없다면 사용자가 문법을 잘못 적었는지 판단하기 어렵습니다. 소스에서 넓게 모은 후보를 조용히 버리는 경로와 달리, 명시적인 정의 자체가 잘못되었을 때는 준비 단계에서 오류를 보고합니다. 요청의 강도가 다른 것입니다.
+
+`createCssUtility`가 반환하는 것은 바로 완성된 규칙이 아니라 디자인 시스템에 등록할 함수입니다. 현재 AST를 읽으면서 정의를 모아 두고, 테마와 기본 유틸리티가 준비된 뒤 등록할 수 있습니다. 소스에서 정의가 등장하는 시점과 실제 등록 함수가 실행되는 시점을 분리합니다.
+
+이렇게 모아 두면 뒤에 정의된 이름을 앞에서 사용할 수도 있습니다. `.button { @apply badge; }`가 먼저 나오고 `@utility badge`가 뒤에 있더라도, 정의를 전부 수집한 뒤 적용하면 이름을 찾을 수 있습니다. 문서를 한 줄씩 읽으면서 그 자리에서 모두 펼치는 구현은 이런 앞쪽 사용을 처리하기 어렵습니다.
+
+## 정적 사용자 유틸리티도 등록된 생성 함수입니다
+
+정적 `@utility`를 처리하는 마지막 분기는 짧습니다.
+
+```ts
+// =======================
+// 예제 9.2: 사용자 정의 본문을 복제하는 정적 생성 함수 (packages/tailwindcss/src/utilities.ts 6429~6436행)
+// =======================
+  if (isValidStaticUtilityName(name)) {
+    return (designSystem: DesignSystem) => {
+      designSystem.utilities.static(name, () => node.nodes.map(cloneAstNode))
+    }
   }
-  for (const name of custom.keys()) {
-    design.compileCandidate(name)
+
+  return null
+}
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utilities.ts#L6429-L6436)
+
+원본은 사용자 정의 본문을 별도의 클래스 문자열 치환 사전에 넣지 않습니다. 기본 `flex`와 같은 `designSystem.utilities`에 정적 생성 함수를 등록합니다. 따라서 후보 파서와 정렬, 변형 적용이 같은 경로를 사용할 수 있습니다. 사용자 정의라는 이유로 다른 출력 파이프라인을 새로 만들지 않습니다.
+
+생성할 때 `cloneAstNode`를 쓰는 것도 중요합니다. `badge`와 `hover:badge`, `badge!`는 같은 정의에서 출발해도 각자의 변형과 중요 표시를 가집니다. 하나의 본문 객체를 그대로 공유하면 한 후보의 변환이 다른 후보에 남을 수 있습니다. 등록된 정의는 재사용하되 생성된 AST는 필요에 맞게 분리합니다.
+
+이 구조 덕분에 `@utility badge { display: flex; color: red; }`는 여러 선언을 가진 유틸리티가 됩니다. 8장의 선언 개수 정렬도 같은 방식으로 적용됩니다. 일반 CSS 선택자 블록을 하나 추가하는 것과 사용자 유틸리티를 등록하는 것의 차이는 여기 있습니다. 등록된 정의는 후보와 변형, 컴파일 순서의 일부가 됩니다.
+
+## 함수형 정의는 값의 모든 부분을 소비해야 합니다
+
+`@utility tab-size-*`처럼 끝에 `-*`가 있는 정의는 함수형 유틸리티가 될 수 있습니다. 본문에는 `--value(integer)`, `--value([integer])`, 테마 이름 공간 같은 값 해석 요청을 둘 수 있습니다. 이 표기는 브라우저가 그대로 실행할 함수가 아니라 생성 단계에서 후보 값으로 대체할 구문입니다.
+
+원본의 주석은 값이 해석되지 않으면 해당 선언을 제거하고, 슬래시를 분수로 소비할지 값과 수정자로 나눌지 일관되게 결정해야 한다고 설명합니다. 같은 후보의 일부를 두 가지 의미로 동시에 사용하는 것을 막는 규칙입니다. 앞 장들의 분수와 수정자 구분이 사용자 정의 문법에도 이어집니다.
+
+실제 생성 함수는 먼저 정의의 AST를 복제하고 사용 여부와 해석 성공 여부를 따로 기록합니다.
+
+```ts
+// =======================
+// 예제 9.3: 값 함수의 존재와 실제 해석 성공을 분리 (packages/tailwindcss/src/utilities.ts 6270~6298행)
+// =======================
+        let atRule = cloneAstNode(node)
+
+        let value = candidate.value
+        let modifier = candidate.modifier
+
+        // Functional CSS utilities must resolve at least one `--value(…)`.
+        // Use `--default(…)` inside `--value(…)` for the omitted-value case.
+
+        // Whether `--value(…)` was used
+        let usedValueFn = false
+
+        // Whether any of the declarations successfully resolved a `--value(…)`.
+        // E.g:
+        // ```css
+        // @utility tab-size-* {
+        //   tab-size: --value(integer);
+        //   tab-size: --value(--tab-size);
+        //   tab-size: --value([integer]);
+        // }
+        // ```
+        // Any of these `tab-size` declarations have to resolve to a valid in
+        // order to make the utility valid.
+        let resolvedValueFn = false
+
+        // Whether `--modifier(…)` was used
+        let usedModifierFn = false
+
+        // Whether any of the declarations successfully resolved a `--modifier(…)`
+        let resolvedModifierFn = false
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utilities.ts#L6270-L6298)
+
+`usedValueFn`과 `resolvedValueFn`은 다른 질문에 답합니다. 본문에 값 함수가 쓰였다는 사실만으로 현재 후보의 값을 처리할 수 있는 것은 아닙니다. 여러 선언이 서로 다른 형태를 시도할 수 있으며, 그중 적어도 하나가 실제 값으로 바뀌어야 함수형 유틸리티가 유효합니다.
+
+수정자도 같은 방식으로 추적합니다. 후보에 `/2`가 붙었는데 어떤 선언도 그 값을 사용하지 않는다면 정상 결과로 남기지 않습니다. 사용자가 쓴 문법의 일부를 조용히 버리고 그럴듯한 CSS를 내보내는 것을 막습니다. 실패한 선언을 제거하는 국소 정책과 후보 전체의 유효성을 판단하는 정책이 따로 있습니다.
+
+```ts
+// =======================
+// 예제 9.4: 값과 수정자, 분수 해석의 전체 일관성 확인 (packages/tailwindcss/src/utilities.ts 6363~6386행)
+// =======================
+        // Functional CSS utilities require `--value(…)`, and one of those
+        // branches must resolve for the candidate to be valid.
+        if (!usedValueFn || !resolvedValueFn) return null
+
+        // Used `--modifier(…)` but nothing resolved
+        if (usedModifierFn && !resolvedModifierFn && modifier !== null) return null
+
+        // Resolved `--value(ratio)` and `--modifier(…)`, which is invalid
+        if (resolvedRatioValue && resolvedModifierFn) return null
+
+        // When a candidate has a modifier, then the `--modifier(…)` must
+        // resolve correctly or the `--value(ratio)` must resolve correctly.
+        if (modifier && !resolvedRatioValue && !resolvedModifierFn) return null
+
+        // Resolved `--value(ratio)`, so all other declarations that didn't use
+        // `--value(ratio)` should be removed. E.g.: `--value(number)` would
+        // otherwise resolve for `foo-1/2`.
+        if (resolvedRatioValue) {
+          for (let [declaration, parent] of resolvedDeclarations) {
+            let idx = parent.nodes.indexOf(declaration)
+            if (idx !== -1) parent.nodes.splice(idx, 1)
+          }
+        }
+
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utilities.ts#L6363-L6386)
+
+값 함수가 없거나 하나도 해결되지 않으면 실패합니다. 분수와 수정자를 동시에 해결한 경우도 거절합니다. 분수가 해결되었다면 일반 숫자 해석으로 남아 있던 선언을 제거합니다. 하나의 문자열 조각을 두 방식으로 소비한 결과가 함께 남지 않도록 정리하는 것입니다.
+
+실제 패키지 테스트는 작은 `tab-size-*` 정의로 숫자 값과 임의 숫자를 확인하고, 소비할 방법이 없는 수정자를 넣으면 결과가 없어야 함을 확인합니다. 이는 단순히 사용자 CSS가 출력에 복사되는지 보는 테스트가 아닙니다. 정의가 같은 후보 생성 계약에 들어왔는지 확인하는 테스트입니다.
+
+## apply를 읽기 전에 정의부터 모읍니다
+
+이제 `apply.ts`의 `substituteAtApply`로 들어갑니다. 함수의 시작에는 가상 루트와 세 가지 수집 자료가 있습니다.
+
+```ts
+// =======================
+// 예제 9.5: apply 대체를 위한 부모, 의존성, 정의 목록 (packages/tailwindcss/src/apply.ts 10~28행)
+// =======================
+export function substituteAtApply(ast: AstNode[], designSystem: DesignSystem) {
+  let features = Features.None
+
+  // Wrap the whole AST in a root rule to make sure there is always a parent
+  // available for `@apply` at-rules. In some cases, the incoming `ast` just
+  // contains `@apply` at-rules which means that there is no proper parent to
+  // rely on.
+  let root = rule('&', ast)
+
+  // Track all nodes containing `@apply`
+  let parents = new Set<AstNode>()
+
+  // Track all the dependencies of an `AstNode`
+  let dependencies = new DefaultMap<AstNode, Set<string>>(() => new Set<string>())
+
+  // Track all `@utility` definitions by its root (name)
+  let definitions = new DefaultMap(() => new Set<AstNode>())
+
+  // Collect all new `@utility` definitions and all `@apply` rules first
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L10-L28)
+
+입력 AST 전체를 `&` 규칙으로 감싸 항상 부모를 갖도록 합니다. 실제 최상위 입력에 `@apply`만 들어 있는 경우도 일관된 부모 경로를 사용하기 위한 장치입니다. 이 가상 루트가 반드시 최종 CSS에 새 선택자로 출력된다는 뜻은 아닙니다. 원래 AST를 수정할 때 순회 문맥을 안정적으로 만들기 위한 내부 구조입니다.
+
+`parents`는 적용할 지시문을 포함한 노드, `dependencies`는 그 노드가 요구하는 유틸리티 이름, `definitions`는 이름에 대응하는 정의 노드들을 저장합니다. 세 자료는 비슷한 집합처럼 보여도 서로 다른 관계를 나타냅니다. 누가 일을 해야 하는지, 무엇을 먼저 필요로 하는지, 그 이름의 정의가 어디인지가 나뉘어 있습니다.
+
+`@utility`를 읽을 때는 함수형 이름 끝의 `-*`를 제거해 루트 이름으로 정의를 모읍니다. `@apply`의 의존성도 후보 파서를 거쳐 루트로 찾습니다. 원시 문자열 전체를 정의 이름과 직접 비교하면 값과 변형이 붙은 후보를 찾기 어렵습니다. 앞 장에서 만든 구조화된 후보가 의존성 분석에도 재사용됩니다.
+
+임의 속성은 등록된 유틸리티 정의를 조회할 필요가 없으므로 같은 의존 관계를 만들지 않습니다. `[color:red]`는 그 자리에서 선언을 만들 수 있지만 `badge`는 정의를 찾아야 합니다. 후보 종류가 생성 경로뿐 아니라 의존성의 존재 여부도 정합니다. 구조를 먼저 만들면 여러 단계가 그 구분을 다시 추측하지 않아도 됩니다.
+
+## 의존하는 쪽보다 의존받는 쪽이 먼저입니다
+
+`badge`가 `base`를 적용하고 `base`가 `flex`를 적용한다면, 바깥 `badge`를 펼치기 전에 안쪽 정의의 `@apply`를 해결해야 합니다. 원본은 **위상 정렬(topological sort)**로 이 순서를 만듭니다. 단순히 소스에서 먼저 등장한 정의부터 처리하지 않습니다.
+
+```ts
+// =======================
+// 예제 9.6: 완료한 노드와 현재 경로의 노드를 구분 (packages/tailwindcss/src/apply.ts 81~96행)
+// =======================
+  // Topological sort before substituting `@apply`
+  let seen = new Set<AstNode>()
+  let sorted: AstNode[] = []
+  let wip = new Set<AstNode>()
+
+  function visit(node: AstNode, path: AstNode[] = []) {
+    if (seen.has(node)) {
+      return
+    }
+
+    // Circular dependency detected
+    if (wip.has(node)) {
+      // Next node in the path is the one that caused the circular dependency
+      let next = path[(path.indexOf(node) + 1) % path.length]
+
+      if (
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L81-L96)
+
+`seen`은 처리가 끝난 노드이고, `wip`는 현재 방문 중인 경로에 들어 있는 노드입니다. 이미 완료한 정의를 또 만나면 재사용하면 되지만, 아직 방문 중인 정의를 다시 만나면 순환입니다. 두 집합을 하나의 '방문함' 표시로 합치면 공유 의존성과 순환을 구분할 수 없습니다.
+
+의존하는 정의들을 먼저 방문한 뒤 현재 노드를 완료 목록에 넣습니다.
+
+```ts
+// =======================
+// 예제 9.7: 의존 정의를 먼저 끝내고 현재 노드를 기록 (packages/tailwindcss/src/apply.ts 136~154행)
+// =======================
+    wip.add(node)
+
+    for (let dependencyId of dependencies.get(node)) {
+      for (let dependency of definitions.get(dependencyId)) {
+        path.push(node)
+        visit(dependency, path)
+        path.pop()
+      }
+    }
+
+    seen.add(node)
+    wip.delete(node)
+
+    sorted.push(node)
+  }
+
+  for (let node of parents) {
+    visit(node)
   }
 ```
 
-두 번째 반복문은 사용자 정의 유틸리티를 준비 단계에서 컴파일한다. 결과를 CSS에 모두 출력한다는 뜻이 아니다. 본문이 유효한지와 의존성이 끝나는지를 확인하고 성공 결과를 캐시에 둘 수 있다. 나중에 사용하지 않은 정의라도 잘못된 `@apply`나 순환 참조가 있으면 준비 단계에서 드러난다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L136-L154)
 
-이 선택은 학습용 프로그램의 오류 시점을 명확히 한다. `compile(css)`가 성공했다면 등록된 사용자 정의 본문의 확장도 준비되었다고 볼 수 있다. 후보가 우연히 등장했을 때만 오류가 생기는 흐름보다 테스트하기 쉽다.
+`sorted.push(node)`가 재귀 방문 뒤에 있다는 점이 핵심입니다. `a`가 `b`를 필요로 한다면 `b`가 먼저 목록에 들어가고, 그 다음 `a`가 들어갑니다. 정의의 등장 순서를 바꾸더라도 의존 관계가 같으면 필요한 처리 순서는 유지될 수 있습니다. 문서의 배치와 실행해야 하는 변환 순서가 분리됩니다.
 
-원본의 [`index.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.test.ts#L652-L735)에는 사용 뒤에 정의한 유틸리티와 여러 단계의 사용자 정의 적용이 있다. 이런 테스트를 먼저 읽으면 단일 순회의 즉시 치환이 충분하지 않다는 것을 알 수 있다.
+여러 정의가 같은 기반 유틸리티를 사용해도 `seen`이 완료한 노드를 다시 처리하지 않도록 합니다. 이 경우는 순환이 아닙니다. 같은 곳으로 들어오는 간선이 여러 개 있는 의존 그래프와 자기 경로로 되돌아오는 순환은 다릅니다. 실습에서 두 유틸리티가 같은 기반을 공유하는 사례와 서로를 적용하는 사례를 나누어 확인하는 이유입니다.
 
-## @apply는 클래스 선택자를 복사하지 않는다
+순환이 발견되면 원본은 단순히 최대 재귀 횟수에 도달하기를 기다리지 않습니다. 현재 경로에서 어떤 다음 정의가 순환을 만들었는지 찾아 구체적인 오류를 구성합니다. 정보가 가장 풍부한 지점에서 실패를 알리므로, 사용자는 출력이 비었다는 결과보다 문제의 원인을 가까이에서 볼 수 있습니다.
 
-`.button` 규칙 안에서 `@apply flex p-4`를 만났다고 하자. 원하는 것은 `.button` 안에 flex와 패딩 선언을 넣는 것이다. `.flex`와 `.p-4` 선택자를 그대로 중첩하면 다른 의미가 된다.
+## 같은 후보 생성 함수를 다시 사용합니다
 
-실습은 후보들을 공통 컴파일 경로에 넣는다. 각 후보는 바깥 클래스 규칙을 가진 결과를 만든다. `expandApply`는 그 규칙의 자식 노드만 꺼내 복사해서 현재 위치에 넣는다. 공통 생성과 변형 로직을 재사용하면서 바깥 선택자는 적용 위치의 선택자로 바뀌는 셈이다.
+의존 순서를 정했으면 각 `@apply`의 후보들을 `compileCandidates`에 넘깁니다. 새로운 CSS 생성기를 만들지 않고 지금까지 읽은 파이프라인을 재사용합니다.
 
-원본 [`apply.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L323-L345)도 생성한 규칙의 자식을 모아 삽입한다. 이것이 `@apply`를 클래스 목록의 문자열 치환으로 설명하면 부족한 이유다. 실제 변환 단위는 AST 노드 배열이다.
+```ts
+// =======================
+// 예제 9.8: apply의 의도를 오류 정책으로 전달 (packages/tailwindcss/src/apply.ts 213~225행)
+// =======================
+      {
+        // Parse the candidates to an AST that we can replace the `@apply` rule
+        // with.
+        let candidates = Object.keys(candidateOffsets)
+        let compiled = compileCandidates(candidates, designSystem, {
+          respectImportant: false,
+          onInvalidCandidate: (candidate) => {
+            // When using prefix, make sure prefix is used in candidate
+            if (designSystem.theme.prefix && !candidate.startsWith(designSystem.theme.prefix)) {
+              throw new Error(
+                `Cannot apply unprefixed utility class \`${candidate}\`. Did you mean \`${designSystem.theme.prefix}:${candidate}\`?`,
+              )
+            }
+```
 
-변형이 붙은 유틸리티를 적용하면 자식 안에 변형 규칙이 남는다. `@apply hover:flex`라면 현재 규칙의 자식으로 hover 조건 구조가 들어갈 수 있다. 선언만 추출해서 넣으면 변형 조건을 잃으므로 자식 노드 전체를 보존해야 한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L213-L225)
 
-실습은 변형이 만드는 규칙까지 복사한다. 복사 대상이 선언만이 아니라 규칙과 at-rule의 하위 트리 전체인 이유다. 2장에서 만든 재귀 복사 함수가 여기서 실제로 필요해진다.
+여기에서는 `respectImportant: false`를 넘깁니다. 디자인 시스템 전체에 설정된 중요 표시를 적용 위치에 그대로 강제하지 않으려는 계약입니다. 그러나 후보 자체에 붙은 중요 표시까지 무조건 없애는 것은 아닙니다. 8장에서 `candidate.important`와 전역 정책의 플래그가 나뉘어 있던 이유가 이 호출부에서 드러납니다.
 
-## @apply 목록의 순서는 그대로 출력 순서가 아니다
+더 큰 차이는 `onInvalidCandidate`입니다. 일반 빌드에서는 무효 이름을 기억하고 넘어갈 수 있지만, 여기서는 후보를 왜 적용할 수 없는지 오류를 만듭니다. 접두사가 필요한 환경에서 빠졌는지, 명시적으로 제외된 이름인지, 변형이 없는지, 테마가 빠졌는지 등을 살펴 더 구체적인 메시지를 고릅니다.
 
-작성자가 `@apply p-4 flex`라고 적었어도 생성 결과는 공통 정렬 정책을 따른다. `expandApply`는 각 후보가 유효한지 확인한 뒤 `compileCandidates`로 정렬한다. 이로써 일반 후보 출력과 적용 지시문의 내부 순서가 서로 다른 규칙을 사용하지 않는다.
+이런 분기가 있다고 모든 실패 원인이 완벽히 진단된다고 약속하는 것은 아닙니다. 마지막에는 알 수 없는 유틸리티라는 일반 오류로 내려갈 수 있습니다. 그래도 후보를 사용한 맥락과 현재 환경을 이용해 가능한 원인을 더 가깝게 설명합니다. 핵심 생성기는 실패를 통지하고, 명시적인 적용을 요구한 호출자는 그 실패를 사용자 오류로 해석합니다.
 
-다만 `@apply` 바깥의 일반 선언 위치까지 전부 다시 정렬하는 것은 아니다. 현재 노드 배열에서 지시문 위치를 생성된 노드들로 바꾼다. 앞뒤의 작성자 선언은 그 위치를 유지한다. 지시문 내부의 후보 정렬과 CSS 블록 전체의 선언 순서를 구분해야 한다.
+이 구분이 장을 열었던 질문의 답입니다. 스캐너가 찾은 `missing`은 실제 클래스인지 확신할 수 없으므로 무시할 수 있습니다. `@apply missing`은 작성자가 그 이름으로 선언을 넣으라고 분명히 요청한 것이므로 조용히 사라지면 안 됩니다. 같은 내부 동작을 쓰면서도 바깥 계약은 다릅니다.
 
-원본도 `compileCandidates`를 사용해 지시문 후보들을 컴파일한다. [`apply.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L215-L230)에서는 전역 important를 존중할지에 대한 플래그를 별도로 전달한다. 직접 작성한 후보의 중요 표시와 환경 전체의 중요 표시가 같은 정책이 아니기 때문이다.
+## 선택자 껍질은 버리고 내용만 넣습니다
 
-실습은 전역 important를 구현하지 않으므로 후보의 `!`만 처리한다. `badge!`를 컴파일한 결과가 일반 `badge`의 선언까지 중요하게 만들지 않는지 테스트한다. 공유된 본문을 직접 수정하는 구현이었다면 이 테스트가 실패한다.
+후보 컴파일러가 만든 결과에는 클래스 선택자가 있습니다. 하지만 `.button { @apply flex; }` 안에 `.flex` 규칙을 그대로 넣고 싶은 것은 아닙니다. 적용 위치에 필요한 것은 그 규칙의 선언과 안쪽 조건입니다. 원본은 바깥 선택자를 벗겨 자식들을 삽입합니다.
 
-## 모르는 이름은 왜 여기서는 오류인가
+```ts
+// =======================
+// 예제 9.9: 생성한 클래스 규칙의 자식을 적용 위치에 삽입 (packages/tailwindcss/src/apply.ts 319~335행)
+// =======================
+        // Collect the nodes to insert in place of the `@apply` rule. When a rule
+        // was used, we want to insert its children instead of the rule because we
+        // don't want the wrapping selector.
+        let newNodes: AstNode[] = []
+        for (let candidateNode of candidateAst) {
+          if (candidateNode.kind === 'rule') {
+            for (let child of candidateNode.nodes) {
+              newNodes.push(child)
+            }
+          } else {
+            newNodes.push(candidateNode)
+          }
+        }
 
-소스 스캐너는 일반 단어를 후보로 반환할 수 있으므로 모르는 이름을 무시해도 된다. 반면 `@apply missing`은 작성자가 명시적으로 해당 유틸리티를 적용하겠다고 요청한 입력이다. 이를 조용히 삭제하면 스타일이 일부 빠진 채 빌드가 성공한다.
+        return WalkAction.Replace(newNodes)
+      }
+    })
+```
 
-실습의 `expandApply`는 각 이름을 컴파일해 보고 결과가 없으면 오류를 낸다. 그 후에만 정렬된 결과를 복사한다. 오류 메시지는 원본만큼 문맥별로 세분화하지 않지만 직접 입력한 지시문 실패를 드러낸다는 정책은 유지한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L319-L335)
 
-원본 `apply.ts`에는 접두사 누락, 명시적 비활성화, 모르는 변형, 테마 참조 누락 가능성 등 여러 오류 분기가 있다. 동일한 “규칙 생성 실패”라도 작성자가 해결할 방법이 다를 수 있으므로 더 구체적인 진단을 제공한다.
+스타일 규칙이면 그 자식들을 넣고, 다른 종류의 노드이면 노드 자체를 넣습니다. 따라서 `hover:flex`처럼 안쪽 조건을 가진 후보를 적용할 때는 단순한 최상위 선언만 꺼내는 것으로 설명할 수 없습니다. 클래스 선택자 껍질을 제거한 뒤 남은 중첩 구조가 적용 위치에 들어갑니다.
 
-이 오류 분기들을 유틸리티 생성 함수 안에 모두 넣지 않는 점도 중요하다. 생성 함수는 스캔 후보 경로에서도 사용된다. 호출 문맥을 아는 `@apply` 처리기가 오류를 구성하면 공통 생성 함수를 유지할 수 있다.
+삽입 전에 생성된 노드들은 복제됩니다. 후보 컴파일 결과는 캐시될 수 있으므로, 적용 위치의 소스 정보를 붙이거나 변환하면서 캐시 원본을 수정하면 다른 사용처가 영향을 받습니다. 정의를 재사용하고 결과를 각 위치에 맞게 분리하는 소유권 문제가 여기에서도 반복됩니다.
 
-## 의존성은 그래프가 된다
+소스 위치는 원래 유틸리티 정의만 가리키지 않도록 조정합니다. 최종 선언이 이 자리에 생긴 직접적인 이유는 `@apply`이기 때문입니다. 원본은 후보별 오프셋을 기억해 해당 사용 구간에 위치를 연결하려고 합니다. 변환된 코드의 출처는 '어디에서 내용을 가져왔는가'와 '왜 여기에서 출력되었는가' 두 질문을 함께 고려해야 합니다.
 
-사용자 정의 유틸리티 `a`가 `b`를 적용하고 `b`가 `c`를 적용하면 정의들 사이에 방향 있는 의존성이 생긴다. `a`를 완성하려면 `b`가 필요하고, `b`를 완성하려면 `c`가 필요하다. 단순한 문자열 목록이 아니라 방향 그래프(directed graph)다.
+이 부분은 단순한 문자열 치환으로 돌아가면 특히 어려워집니다. 중첩 조건을 보존하고, 캐시를 오염시키지 않고, 사용 위치를 기록하려면 트리와 노드 단위가 필요합니다. 2장에서 CSS를 먼저 AST로 만든 결정이 마지막 지시문 처리까지 지탱하는 셈입니다.
 
-서로 독립적인 두 유틸리티는 어느 쪽을 먼저 확장해도 되지만 의존 관계가 있는 경우에는 순서가 중요하다. 원본은 정의와 적용 노드를 모으고 의존성을 기록한 뒤 위상 정렬(topological sort)에 해당하는 방문 순서로 확장한다.
+## keyframes와 mixin 표기는 다른 계약입니다
 
-[`apply.ts`의 앞부분](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L10-L80)을 보면 부모 노드 집합, 의존성 맵, 유틸리티 이름별 정의 맵을 만든다. 이후 [`방문 함수`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L83-L153)는 방문 완료 집합과 현재 작업 집합을 구분한다.
+`@apply`를 어디에서나 같은 뜻으로 펼치지는 않습니다. 원본은 `@keyframes` 아래에 있는 `@apply`를 찾아 오류를 냅니다. 키프레임 안의 선언과 선택자 기반 유틸리티의 조건을 무조건 섞지 않겠다는 명시적인 제한입니다. 잘못된 위치를 나중의 출력 단계까지 넘기지 않습니다.
 
-방문 완료와 현재 작업은 다른 상태다. 완료한 노드를 다시 만나는 것은 재사용이지만 현재 작업 중인 노드를 다시 만나는 것은 순환의 증거다. 하나의 `visited` 집합만 두면 두 경우를 구별하기 어렵다.
+또한 이 버전의 `apply.ts`는 `--`로 시작하는 이름들을 별도로 모읍니다. 그런 이름만 있는 `@apply`는 CSS mixin을 의도한 것으로 보고 그대로 남기는 경로가 있습니다. 따라서 '최종 출력에는 어떤 `@apply`도 남지 않는다'고 일반화하면 이 실제 분기와 충돌합니다. Tailwind 유틸리티를 적용하는 지시문과 다른 CSS 구문이 같은 철자를 사용할 수 있습니다.
 
-## 작은 구현은 요청 시 확장과 active 집합을 사용한다
+두 종류를 한 `@apply`에 섞으면 오류를 냅니다. 유틸리티 이름에 본문이 붙은 경우도 허용하지 않습니다. 구문이 겹친다고 어느 쪽 의미인지 추측해서 일부만 처리하지 않고, 분리해서 쓰도록 요구하는 계약입니다. 이 설명은 현재 원본의 처리 방식에 대한 것이며 다른 제안이나 브라우저 지원 상태를 확인한 주장으로 확대하지 않습니다.
 
-실습은 별도의 전체 위상 정렬 결과 배열을 만들지 않는다. 등록 함수가 호출되면 필요한 사용자 유틸리티를 재귀적으로 컴파일한다. 이미 성공한 결과는 캐시에서 가져오고, 아직 계산 중인 원문 후보를 `active` 집합에 둔다.
+실제 테스트는 `@apply --card;`가 그대로 남는 경우와 `@apply --card flex;`가 실패하는 경우를 나누어 봅니다. 일반적인 유틸리티 적용 테스트만으로는 이 경계를 놓칠 수 있습니다. 새로운 문법과 같은 이름을 공유하는 도구를 읽을 때는 익숙한 이름도 전체 분기를 다시 확인해야 합니다.
 
-같은 후보가 active에 있는 동안 다시 요청되면 순환 의존성 오류를 낸다. 성공 결과를 캐시에 넣는 시점은 확장이 끝난 뒤다. 계산 시작과 동시에 빈 결과를 캐시에 넣어 두면 순환을 정상적인 캐시 적중처럼 숨길 수 있으므로 그렇게 하지 않는다.
+## 사용자 변형은 정의 순서와 의존 순서를 함께 가집니다
 
-`active`에서 제거하는 일은 `finally`에 둔다. 생성 함수 안에서 오류가 나더라도 현재 작업 상태가 남지 않게 한다. 이 처리는 알 수 없는 모든 예외를 무시하기 위한 방어 코드가 아니다. 재귀 확장의 정상적인 상태 수명 계약을 지키기 위한 정리다.
+`@custom-variant`도 먼저 수집한 뒤 등록합니다. 선택자만 있는 형식은 그 선택자들로 노드를 감싸는 정적 변형을 만들고, 본문이 있는 형식은 `@slot`을 가진 트리를 이용합니다. 두 형식을 동시에 쓰면 오류를 냅니다. 무엇이 사용될 본문인지 모호하게 만들지 않습니다.
 
-실습의 순환 검출은 원문 후보를 키로 사용한다. 사용자 정의 본문에 적힌 후보 집합이 유한하고 등록 함수가 그 본문을 반복해서 확장하므로, 순환 경로를 따라가면 현재 처리 중인 후보를 다시 만나게 된다. 함수형 사용자 정의 유틸리티처럼 확장 과정에서 새 이름을 계산하는 일반 모델은 지원하지 않는다.
+본문 안에 `@variant`가 있으면 다른 변형에 대한 의존성이 생깁니다. 원본은 그 이름들을 모아 위상 정렬합니다. 그런데 변형의 출력 순서는 CSS에서 정의한 순서에도 연결되어 있습니다. 의존성 때문에 실제 등록 순서를 바꾸면서 사용자에게 보이는 정렬 순서까지 바뀌면 안 될 수 있습니다.
 
-원본은 후보의 루트와 정의 노드 사이의 의존성을 수집한다. 따라서 실습의 active 문자열 집합과 원본의 그래프 노드를 같은 것으로 설명하지 않는다. 작은 지원 범위에서는 재귀 캐시 방식으로 충분하지만 더 넓은 등록 모델에서는 의존성 표현을 다시 설계해야 한다.
+```ts
+// =======================
+// 예제 9.10: 정렬 위치를 먼저 예약하는 사용자 변형 (packages/tailwindcss/src/index.ts 623~630행)
+// =======================
+  for (let name of customVariants.keys()) {
+    // Pre-register the variant to ensure its position in the variant list is
+    // based on the order we see them in the CSS.
+    designSystem.variants.static(name, () => {})
+  }
 
-## 순환을 한 번의 실행에서 증명한다
+  // Register custom variants in order
+  for (let variant of topologicalSort(customVariantDependencies, {
+```
 
-테스트는 `a`가 `b`를 적용하고 `b`가 `a`를 적용하는 CSS를 넣어 `compile`이 오류를 내는지 확인한다. 시간 제한까지 기다렸다가 멈추는 방식이 아니다. 동일한 작업 노드를 다시 만나는 정확한 조건으로 종료해야 한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L623-L630)
 
-스택 오버플로가 날 때까지 재귀를 계속하는 구현은 순환을 처리한 구현이 아니다. 오류 메시지가 결국 나왔다고 해서 충분하지 않다. 어느 의존성 때문에 실패했는지 말할 수 있어야 작성자가 수정할 수 있다.
+빈 함수로 이름을 먼저 등록해 정렬 위치를 확보합니다. 그 다음 의존성 순서대로 실제 함수를 등록합니다. 정렬상의 위치와 초기화가 가능한 순서라는 두 종류의 순서를 분리한 것입니다. 단순히 '정의는 순서대로 처리한다'고 설명하면 이 두 요구가 충돌하는 이유를 놓칩니다.
 
-실습의 오류에는 active 경로와 다시 요청한 후보가 나타난다. 원본은 가능하면 어떤 `@apply`가 어느 유틸리티의 순환을 만들었는지 더 구체적으로 알려 준다. 작은 구현에서는 경로 문자열로도 구조를 관찰할 수 있다.
+순환 의존성이 있으면 원본은 정의들의 관계를 CSS 조각으로 만들어 오류를 보고합니다. 유틸리티의 `@apply` 순환과 세부 구현은 다르지만 같은 원리가 적용됩니다. 서로를 필요로 하는 정의들을 한 번의 소스 순회로 즉시 완성할 수 없으므로 그래프와 완료 순서가 필요합니다.
 
-순환 검사와 앞선 정의 참조 검사는 함께 있어야 한다. 순환을 막겠다며 아직 완성되지 않은 이름을 모두 거절하면 앞으로 정의한 유틸리티도 사용할 수 없다. 모든 이름을 먼저 등록하되 현재 작업 경로만 구별하는 것이 핵심이다.
+정의용 `@custom-variant`는 최종 출력에서 제거됩니다. 반면 사용 위치의 `@variant`는 등록된 변형을 현재 노드에 적용하는 요청입니다. 이름이 비슷해도 하나는 환경을 만들고 다른 하나는 환경을 사용합니다. `@utility`와 `@apply`의 관계처럼 정의와 사용의 역할을 나누어 볼 수 있습니다.
 
-## 중첩 @apply와 키프레임
+## source는 파일을 읽는 명령이면서 코어의 반환 정보입니다
 
-일반 규칙 안에 중첩 규칙이 있고 그 안에 `@apply`가 있을 수 있다. 실습 `expandApply`는 선언이 아닌 노드의 자식 배열을 재귀적으로 처리한다. 현재 노드가 apply 지시문이면 결과 노드 배열로 바꾸고, 다른 규칙이면 구조를 유지한 채 자식만 확장한다.
+`@source`는 클래스 후보를 어디에서 얻을지 표현합니다. 그런데 코어가 지시문을 읽는 자리에서 모든 파일을 직접 탐색하는 것은 아닙니다. 경로 형태는 기준 경로와 패턴, 제외 여부를 모아 반환할 자료에 넣습니다. 실제 파일 탐색은 3장에서 읽은 스캐너와 통합 경계로 이어집니다.
 
-키프레임 안의 `@apply`는 별도로 거절한다. 원본의 [`apply.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L27-L39)도 키프레임 내부를 검사해 오류를 낸다. 일반 선택자 규칙과 애니메이션 단계의 규칙은 같은 확장 문맥이라고 취급하지 않는다.
+```ts
+// =======================
+// 예제 9.11: 인라인 후보와 경로 정보를 서로 다른 곳에 수집 (packages/tailwindcss/src/index.ts 289~308행)
+// =======================
+      let source = path.slice(1, -1)
 
-실습 테스트에는 이 실패 경로가 있다. 키프레임을 일반 at-rule로 순회하기만 하면 우연히 선언을 넣을 수 있지만, 원본의 지원 계약과 다른 동작이 된다. 성공하는 경우만 따라 만든 복사기는 이런 제한을 놓치기 쉽다.
+      if (inline) {
+        let destination = not ? ignoredCandidates : inlineCandidates
+        let sources = segment(source, ' ')
+        for (let source of sources) {
+          for (let candidate of expand(source)) {
+            destination.push(candidate)
+          }
+        }
+      } else {
+        sources.push({
+          base: ctx.context.base as string,
+          pattern: source,
+          negated: not,
+        })
+      }
 
-사용자 정의 유틸리티 안에 중첩 focus 규칙이 있고 그 안에서 패딩을 적용하는 테스트도 있다. 같은 유틸리티의 일반형과 중요형을 함께 출력해 중첩 선언까지 중요 표시가 분리되는지 확인한다. 재귀 확장과 재귀 복사가 실제로 연결되는 사례다.
+      return WalkAction.ReplaceSkip([])
+    }
+```
 
-## 기능을 정리한 뒤 지시문을 제거한다
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L289-L308)
 
-등록된 `@utility` 본문을 바로 삭제하면 그 안의 `@apply` 의존성을 처리할 수 없을 수 있다. 원본은 등록과 적용 처리가 끝난 뒤 최상위 utility 지시문을 제거한다. [`index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L671-L697)의 주석은 이 순서를 설명한다.
+`inline`이면 후보 문자열을 공백으로 나누고 중괄호 확장으로 얻은 이름들을 목록에 넣습니다. 제외 표기가 있으면 `ignoredCandidates` 쪽으로 보냅니다. 파일을 읽어야 하는 패턴과 이미 완성된 이름 목록은 다르므로 같은 배열에 섞지 않습니다. 입력 문법의 종류가 나중의 처리 비용과 단계까지 정합니다.
 
-실습은 본문을 별도 Map에 보관하고 모든 등록 함수의 준비를 마친 뒤 원본 AST에서 지시문을 제거한다. 이후 일반 CSS의 apply를 확장한다. 본문을 잃지 않게 별도로 보관했으므로 삭제 시점이 안전하다.
+일반 경로에는 `base`가 함께 저장됩니다. import된 CSS 안에 상대 경로 `@source`가 있을 수 있으므로 루트 작업 디렉터리 하나로 모든 패턴을 해석할 수 없습니다. 1장에서 로더가 내용뿐 아니라 기준 경로를 돌려주던 계약이 여기와 이어집니다. 파일을 불러온 문맥이 소스 탐색의 의미에도 영향을 줍니다.
 
-컴파일러가 소비한 지시문은 최종 CSS에 남지 않아야 한다. 테스트는 `@apply`와 `@utility` 문자열이 출력에 없는지도 확인한다. 다만 모든 `@` 규칙이 사라져야 하는 것은 아니다. 생성한 미디어 규칙이나 작성자의 layer 규칙은 브라우저가 처리할 CSS로 남는다.
+지시문은 따옴표와 중첩, 본문 여부를 검증한 뒤 AST에서 제거합니다. 브라우저가 파일 탐색을 실행하도록 남기는 구문이 아니기 때문입니다. 다만 그 의미는 사라지지 않고 반환된 소스 정보나 인라인 후보 목록으로 옮겨갑니다. 지시문 제거를 단순 삭제로 읽지 말고 어디로 정보가 이동했는지 찾아야 합니다.
 
-## 함수형 @utility는 왜 별도의 주제인가
+`@source not inline`으로 제외한 이름은 디자인 시스템의 무효 후보 집합에 먼저 넣습니다. 일반 스캔에서 발견된 실패 이름과 같은 자료구조를 사용하지만, 처리 시점은 더 이릅니다. `@apply`가 실행될 때 이 집합에는 명시적으로 제외된 이름이 들어 있으므로, 사용자가 금지한 유틸리티라는 구체적인 오류를 낼 수 있습니다. 집합의 내용도 수명에 따라 뜻이 달라질 수 있습니다.
 
-원본은 정적 본문뿐 아니라 `tab-size-*` 같은 함수형 사용자 정의 유틸리티를 지원한다. [`createCssUtility`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utilities.ts#L6079-L6113)의 주석은 `--value()`와 `--modifier()`가 이름 있는 값, bare 값, 임의 값, 테마 값 등을 해석하는 규칙을 설명한다.
+## 모든 등록을 마친 뒤 적용합니다
 
-함수형 본문은 단순한 노드 복사로 끝나지 않는다. 후보의 값과 수정자를 각 선언의 함수에 연결하고, 값을 해석하지 못한 선언을 제거할지 후보 전체를 거절할지 결정해야 한다. 분수로 해석한 값과 수정자 해석을 동시에 사용할 수 없는 경우도 있다.
+여러 지시문을 읽고 나면 `index.ts`는 등록된 변형과 유틸리티를 이용해 사용 위치를 변환합니다. 순서가 짧은 몇 줄로 모여 있습니다.
 
-이 기능은 이미 배운 후보 파서, 테마 조회, 값 파서, 유틸리티 등록을 다시 결합한다. 그래서 마지막에 별도의 문자열 치환 하나를 추가하는 정도로 완성할 수 없다. 실습은 정적 이름만 허용하고 함수형 이름은 오류로 거절한다.
+```ts
+// =======================
+// 예제 9.12: 변형, 함수, apply를 대체한 뒤 삽입 노드를 준비 (packages/tailwindcss/src/index.ts 672~683행)
+// =======================
 
-연습으로 확장하려면 먼저 하나의 값 종류만 지원하는 것이 좋다. 예를 들어 숫자 bare 값 하나를 선언에 넣는 기능부터 만들고, 테마와 임의 값을 차례로 추가한다. 지원하지 않는 후보 조각이 남았는데도 일부 선언만 출력하는 일이 없도록 유효성 계약을 함께 정한다.
+  features |= substituteAtVariant(ast, designSystem)
+  features |= substituteFunctions(ast, designSystem)
+  features |= substituteAtApply(ast, designSystem)
 
-## @variant와 @custom-variant는 적용과 등록의 쌍이다
+  // Replace the `@tailwind utilities` node with a context since it prints
+  // children directly.
+  if (utilitiesNode) {
+    let node = utilitiesNode as AstNode as Context
+    node.kind = 'context'
+    node.context = {}
+  }
+```
 
-앞 장에서 본 `@variant`는 기존 변형을 CSS 내용에 적용한다. `@custom-variant`는 새 변형 이름을 등록한다. 두 이름이 비슷하지만 처리 단계는 다르다. utility와 apply의 관계처럼 등록 정보가 사용보다 먼저 준비되어야 한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L672-L683)
 
-원본 `index.ts`는 사용자 정의 변형의 의존성을 수집하고 순서를 정한다. 선택자형 정의와 본문형 정의가 있으며, 본문형에는 `@slot`이 실제 내용을 끼워 넣을 위치를 나타낸다. `@variant`를 포함한 사용자 정의 변형끼리 순환할 수도 있으므로 의존성 검사도 필요하다.
+`@variant`와 함수 치환을 처리한 뒤 `@apply`를 대체합니다. 그 다음 유틸리티 삽입 지점은 자식들을 직접 출력하는 context 노드로 바뀝니다. 후보 빌드가 나중에 새 규칙을 만들었을 때 이 위치에 넣을 수 있도록 준비하는 것입니다. `compile`이 단순히 파서만 호출하고 끝나지 않는 이유가 이제 전체적으로 보입니다.
 
-기준 소스에는 최상위 `@variant`의 일부 형태를 이전 custom variant 문법으로 해석하는 호환 분기도 있다. [`index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L310-L343)를 보면 본문이 없거나 `@slot`이 있는 경우를 구분한다. 같은 철자의 지시문이라도 형태와 위치에 따라 역할이 달라질 수 있으므로 버전 소스를 읽어야 한다.
+`@utility` 정의는 그보다 더 뒤에서 제거됩니다. 주석은 내부의 `@apply`를 먼저 처리해야 해서 일찍 지울 수 없었다고 설명합니다. 정의를 등록하는 데 필요한 정보만 복사했다고 바로 원래 노드를 버리면, 의존성 분석과 본문 변환이 아직 필요한 경우를 놓칠 수 있습니다. 어떤 노드가 더 이상 필요 없는지는 마지막 소비자가 끝난 뒤에 판단해야 합니다.
 
-실습은 이 호환 문법까지 구현하지 않는다. 이름만 비슷하다고 두 지시문을 똑같이 처리하거나, 처리하지 못한 지시문을 그대로 출력하지 않는다. 지원 범위를 코드와 문서에서 일치시키는 편이 낫다.
+이 순서에는 여러 장의 결정이 연결되어 있습니다. 파서는 구조와 위치를 보존하고, 수집 단계는 환경과 의존성을 만들고, 생성 함수는 후보를 AST로 바꾸고, 변형은 범위를 더하며, 정렬과 최적화가 최종 결과를 준비합니다. 지시문은 그 옆에 붙은 특별 기능이 아니라 같은 경로에 정보를 넣고 사용하는 다른 진입점입니다.
 
-## @source는 CSS 노드를 만드는 지시문만이 아니다
+## 실행 검증은 정의 순서와 실패 의도를 바꿔 봅니다
 
-`@source`는 추가 탐색 경로나 inline 후보를 제공한다. 원본은 경로형 source를 `base`, `pattern`, `negated` 정보로 모아 반환한다. CSS의 선언이나 선택자를 만드는 작업과 다르다.
+`09-directives/reading-directives.test.ts`는 실제 `tailwindcss`를 호출합니다. 앞에서 사용하고 뒤에서 정의한 정적 유틸리티, 여러 단계의 `@apply`, 같은 기반을 공유하는 정의, 순환하는 정의를 따로 확인합니다. 정상 결과와 실패를 함께 보아야 의존성 정렬이 단순한 우연한 순회 순서에 기대지 않는지 알 수 있습니다.
 
-[`index.test.ts`의 source 테스트](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.test.ts#L3847-L3887)는 `compile` 반환값의 `sources` 배열을 검사한다. 이 테스트에서 중요한 결과는 CSS 문자열이 아니다. 코어가 통합 패키지와 스캐너에 전달할 메타데이터다.
+정적 정의에 변형과 중요 표시를 각각 적용해 본문이 서로 오염되지 않는지도 확인합니다. 알 수 없는 명시적 적용은 오류여야 하지만 일반 후보 목록의 알 수 없는 이름은 전체 빌드를 중단하지 않아야 합니다. 같은 내부 함수에 어떤 실패 정책을 붙였는지 검증하는 사례입니다.
 
-`@source inline(...)`은 파일 경로 대신 후보를 직접 제공한다. 원본에는 중괄호 확장(brace expansion)으로 후보 범위를 펼치는 처리도 있다. [`index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L251-L308)는 inline과 경로, 제외 여부를 나누어 저장한다.
+인라인 소스와 제외 후보는 파일 시스템을 만들지 않고 확인할 수 있습니다. 빈 후보 배열로 빌드해도 인라인 이름이 생성되고, 제외한 이름은 직접 전달해도 생기지 않아야 합니다. 경로형 `@source`는 반환된 `sources`의 기준 경로와 패턴을 확인합니다. 실제 Rust 파일 탐색을 실행한 검증과 혼동하지 않도록 코어의 반환 계약만 검사합니다.
 
-이 기능을 스캐너가 JavaScript를 실행해서 동적 이름을 추측하는 기능과 혼동해서는 안 된다. 작성자가 후보를 명시적으로 제공하는 별도의 입력 경로다. 완성된 후보를 얻을 방법을 늘리는 것이지 실행 언어 전체를 평가하는 것은 아니다.
+미니 컴파일러에 남아 있는 사용자 유틸리티와 `@apply` 비교 테스트는 정의를 모으고 내용을 펼치는 짧은 손 추적입니다. 두 유틸리티가 서로를 참조할 때 완료된 집합과 현재 경로 집합이 왜 다른지 직접 적어 볼 수 있습니다. 그 작은 흐름을 확인한 뒤 원본의 위치 추적과 함수형 값, 사용자 변형 등록으로 돌아오면 각 단계가 추가로 책임지는 정보가 보입니다.
 
-실습은 파일 시스템 스캐너가 없으므로 `@source`를 구현하지 않는다. 필요한 후보는 `build` 인자로 전달한다. 원본의 source 메타데이터와 자동 탐색을 붙이려면 빌드 통합 층이 필요하며 후보 파서만 수정해서 해결할 수 없다.
+## 정리하면
 
-## 기준 버전의 @apply에는 다른 문법과의 경계도 있다
+- 정의 지시문은 먼저 수집하고 등록하며, 사용 지시문은 준비된 환경에서 처리합니다.
+- 사용자 유틸리티도 기본 유틸리티와 같은 후보 생성과 정렬 경로를 사용합니다.
+- 함수형 정의는 값과 수정자를 실제로 소비했는지 확인해 부분적인 성공을 남기지 않습니다.
+- `@apply`는 의존성을 정렬하고 본문을 복제해 넣으며, 명시적 요청의 실패를 오류로 보고합니다.
+- 사용자 변형의 정렬 위치와 의존 초기화 순서는 다르고, 소스 지시문의 정보는 스캐너 경계로 전달됩니다.
 
-원본 `apply.ts`를 읽으면 `--`로 시작하는 dashed ident를 일반 유틸리티 이름과 구분하는 분기가 있다. [`apply.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/apply.ts#L169-L214)는 이런 이름만 있는 apply를 CSS mixin 의도로 보고 그대로 두는 경로와, 유틸리티 이름과 혼합했을 때 오류를 내는 경로를 갖는다.
+제가 이 마지막 연결부에서 배운 것은 재사용이 같은 동작을 어디서나 같은 정책으로 호출한다는 뜻은 아니라는 점입니다. 후보를 CSS로 만드는 핵심은 공유하지만, 우연히 발견한 단어와 작성자가 요구한 적용은 다르게 실패해야 합니다. 공통 함수가 정보를 충분히 돌려주고 호출자가 의도를 더했을 때 두 요구를 함께 만족할 수 있었습니다.
 
-따라서 이 기준 버전에서 모든 `@apply`가 무조건 Tailwind 유틸리티 치환이라고 설명하면 부정확하다. 이 책의 실습은 유틸리티 적용 부분집합만 구현한다. dashed ident를 모르는 유틸리티로 처리해 오류를 내며 CSS mixin 문법을 구현했다고 주장하지 않는다.
-
-이 차이는 소스의 새로운 분기를 발견했을 때 다루는 태도를 보여 준다. 학습용 범위를 무작정 넓히기보다 원본이 어떤 입력을 별도로 다루는지 설명하고 현재 구현의 계약과 비교한다. 독자가 기준 버전의 실제 파일에서 그 분기를 찾을 수 있도록 링크를 남긴다.
-
-## 최종 테스트와 전체 흐름
-
-완성한 실습은 CSS를 파싱하고 테마와 사용자 정의 유틸리티를 등록한다. 사용자 정의 본문의 apply를 확인하고 일반 CSS의 apply를 확장한다. 빌더는 스캐너나 호출자가 준 후보를 누적해 공통 컴파일 경로로 생성하고 정렬한 뒤 삽입 위치에 넣는다.
-
-테스트는 앞으로 정의된 사용자 유틸리티를 적용하고, 중첩 적용과 중요 표시가 서로 오염되지 않는지 확인한다. 모르는 적용 이름, 순환 의존성, 키프레임 안의 apply, 빈 utility, 중첩 utility, 지원하지 않는 source는 오류로 확인한다.
-
-실제 패키지에도 같은 작은 `@utility`와 `@apply` 입력을 전달하고 생성 선언을 비교한다. 이 비교는 정적 사용자 정의 유틸리티와 기본 적용의 교집합을 증명한다. 함수형 utility, custom variant, source 통합, 소스 맵까지 같다는 뜻은 아니다.
-
-## 원본과의 차이
-
-- 사용자 정의 유틸리티는 정적 이름 하나와 본문 하나만 지원한다.
-- 전체 의존성 그래프의 위상 정렬 대신 재귀 확장과 active 집합을 사용한다.
-- 오류는 원본의 문맥별 진단보다 단순하다.
-- CSS mixin 형태의 `@apply`를 보존하는 경로는 없다.
-- `@variant`, `@custom-variant`, `@source`, import와 reference는 지원하지 않는다.
-- 소스 위치를 적용 지시문 위치로 다시 지정하는 처리는 없다.
-
-## 정리와 연습 문제
-
-지시문은 CSS 안에 적는 컴파일러 입력이지만 모두 같은 것을 바꾸지는 않는다. 등록 지시문을 먼저 모으고 적용 지시문을 나중에 펼치면 정의 순서에 대한 불필요한 제약을 줄일 수 있다. AST 복사와 의존성 검사는 기능이 커진 뒤 붙이는 장식이 아니라 재사용 가능한 확장의 기본 조건이다.
-
-1. apply 의존성을 명시적인 그래프로 만들고 위상 정렬 순서를 출력해 본다. 해답 방향은 유틸리티 정의와 일반 CSS 부모 노드를 구분하고 작업 중과 완료 상태를 별도로 기록하는 것이다.
-2. 함수형 `@utility`의 `--value(number)`만 지원한다. 해답 방향은 후보의 모든 조각이 처리되었는지 검사하고 지원하지 않는 수정자를 조용히 무시하지 않는 것이다.
-3. source inline의 단일 문자열 형태만 구현한다. 해답 방향은 후보를 직접 준비 목록에 추가하되 파일 경로 탐색과는 별도의 계약으로 유지하는 것이다.
-4. 오류 메시지에 지시문의 소스 위치를 추가한다. 해답 방향은 파서에서 위치를 보존하고 생성 노드를 복사할 때 정의 위치와 적용 위치 중 어떤 정보를 전달할지 결정하는 것이다.
+이제 이 부에서 읽은 한 클래스의 여정을 다시 이어 볼 수 있습니다. 소스 텍스트의 구간이 후보가 되고, 후보는 환경 안에서 뜻을 얻고, 선언과 조건의 트리가 되어 일정한 순서로 출력됩니다. 다음 부의 맺음말에서는 이런 경계와 수명, 실패 정책을 상태 관리와 폼, 서버 상태 라이브러리에서 읽은 결정들과 함께 돌아보겠습니다.

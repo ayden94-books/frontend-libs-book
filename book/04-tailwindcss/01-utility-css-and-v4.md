@@ -1,152 +1,401 @@
-# 1장. 유틸리티 CSS를 컴파일 문제로 바라보기
+# 1장. CSS를 준비하는 시간과 클래스를 받는 시간
 
-## 이 장의 질문
+처음 `compile`의 반환 타입을 읽었을 때 저는 이름을 한 번 더 확인했습니다. 컴파일 함수라면 CSS를 돌려줄 것 같은데, 실제로는 `build`라는 함수를 가진 객체가 나옵니다. 더구나 `compile`은 비동기이고 `build`는 동기입니다. 클래스 이름 하나를 CSS로 바꾸는 데 왜 두 번의 호출이 필요할까요?
 
-`flex`, `p-4`, `hover:bg-red-500`을 썼을 때 필요한 CSS만 생성하려면 어떤 프로그램들이 협력해야 하는가. 이 장을 마치면 Tailwind CSS 4.3.3의 입력을 소스 텍스트와 스타일시트 설정으로 나누고, Rust 스캐너와 TypeScript 컴파일러, 빌드 도구 통합 패키지가 각각 어디까지 책임지는지 설명할 수 있다.
+이 질문을 따라가면 Tailwind CSS 4.3.3이 어떤 프로그램인지 보입니다. 파일에서 문자열을 찾는 일, 그 문자열의 의미를 정하는 일, 필요한 규칙을 모아 출력하는 일은 서로 다른 시점에 일어납니다. 우리가 화면에서 `p-4` 하나를 추가하는 것과 테마의 간격 기준을 바꾸는 것도 같은 변경이 아닙니다. 원본은 이 차이를 함수의 경계로 드러냅니다.
 
-화면을 만들 때는 클래스 목록이 먼저 보인다. 그러나 라이브러리 내부를 읽을 때도 클래스 목록에서 출발해 모든 문제를 한꺼번에 해결하려고 하면 구조를 놓치기 쉽다. `p-4`에서 간격을 찾는 함수와 프로젝트 폴더에서 HTML 파일을 찾는 함수는 같은 자료를 다루지 않는다. 그 둘을 같은 코드에 넣지 않는 이유를 이해하는 것이 이 장의 출발점이다.
+## 유틸리티 하나의 뜻은 어디에서 올까요
 
-## 스타일 이름을 붙이는 두 가지 방식
+**유틸리티 CSS(utility CSS)**는 작은 스타일 규칙에 이름을 붙여 조합하는 방식입니다. `flex`에는 배치 방식이, `p-4`에는 여백을 구하는 규칙이 들어 있습니다. 그런데 이 둘은 같은 방식으로 만들어지지 않습니다. `flex`는 고정된 선언을 만들 수 있지만, `p-4`의 숫자를 실제 길이로 바꾸려면 테마가 필요합니다. 클래스 목록만 보고 모든 의미가 이미 완성되어 있다고 생각하면 이 차이를 놓치기 쉽습니다.
 
-컴포넌트마다 `.profile-card`, `.primary-button` 같은 이름을 정하면 마크업은 짧아진다. 대신 이름과 스타일의 관계를 별도 파일에서 찾아야 한다. 같은 간격과 배경색을 여러 컴포넌트가 사용해도 CSS 선언은 여러 곳에서 반복될 수 있다. 반복을 줄이려고 클래스를 너무 넓게 공유하면 한 컴포넌트를 수정할 때 다른 컴포넌트도 영향을 받는다. 이름을 어디까지 공유할지가 설계 문제가 된다.
+예를 들어 간격 기준을 `0.25rem`으로 둔 환경과 `1rem`으로 둔 환경에서 같은 `p-4`를 사용해 봅니다. 이름은 같아도 그 이름이 가리키는 계산은 서로 다른 변수 값에 기대게 됩니다. 반대로 같은 환경에서 `flex`를 쓰는 요소가 열 개가 되었다고 `display: flex` 규칙을 열 번 생성할 이유는 없습니다. 이름의 의미를 준비하는 일과 이름이 필요하다는 사실을 수집하는 일을 분리할 수 있습니다.
 
-유틸리티 CSS(utility CSS)는 공유 단위를 더 작은 시각적 규칙으로 잡는다. `flex`는 배치 방식, `p-4`는 안쪽 여백, `bg-red-500`은 배경색에 대응한다. 컴포넌트의 의미는 React 컴포넌트 이름이 맡고, 스타일 조합은 클래스 목록에 나타난다. 이것이 모든 스타일을 유틸리티로 바꿔야 한다는 주장은 아니다. 반복되는 낮은 수준의 선택을 작은 이름으로 표현하는 방식이다.
+이 구분은 클래스를 미리 모두 적어 둔 사전과도 다릅니다. `w-[23px]`처럼 사용자가 직접 쓴 값은 정해진 이름 목록에서 찾는 것만으로 처리할 수 없습니다. 문자열을 읽고 구조를 알아낸 뒤 선언을 만들어야 합니다. 여기서 **컴파일러(compiler)**라는 말은 비유가 아니라 실제 작업을 설명합니다. 입력에 문법이 있고, 중간 자료가 있으며, 최종 CSS로 내려가는 변환 단계가 있습니다.
 
-이때 긴 클래스 목록을 단순한 중복이라고만 보면 중요한 차이를 놓친다. 여러 요소에서 `p-4`를 사용해도 생성된 규칙은 공유할 수 있다. 컴포넌트가 하나 늘었다는 이유만으로 같은 선언을 다시 출력할 필요는 없다. 반대로 서로 다른 상태와 값이 필요하면 그 조합을 나타내는 새 후보가 생긴다. 입력 마크업의 길이와 출력 CSS 규칙 수는 같은 척도가 아니다.
+그렇다고 브라우저 대신 CSS 전체의 의미를 결정한다는 뜻은 아닙니다. Tailwind는 자신이 맡은 지시문과 후보를 해석하고, 최종 CSS의 계산과 적용은 브라우저에 남깁니다. 일반 테마 값에 `var(--spacing)` 같은 참조를 남기는 이유도 이 경계와 연결됩니다. 빌드할 때 정해야 하는 것과 실행할 때 값이 정해져도 되는 것을 구별하는 셈입니다.
 
-유틸리티 이름을 고정된 사전으로만 제공하면 색, 간격, 상태 조합이 늘어날 때 문제가 생긴다. 이름을 모두 미리 작성할수록 사용하지 않는 규칙도 많아진다. `w-[23px]`처럼 사용자가 값을 직접 적는 임의 값(arbitrary value)은 유한한 사전으로 준비하기도 어렵다. 따라서 필요한 이름을 발견한 뒤 의미를 해석해서 규칙을 만드는 모델이 자연스럽다.
+## 공개 진입점에는 소스 파일 목록이 없습니다
 
-컴파일러(compiler)라는 표현은 이 변환을 정확하게 가리킨다. 입력 언어에는 클래스 후보뿐 아니라 `@theme` 같은 지시문(directive)이 있다. 중간 표현은 CSS AST와 구조화한 후보 객체다. 출력은 브라우저가 처리할 CSS다. 이름을 검색해 문자열 조각을 붙이는 것보다 단계가 많지만, 각 단계의 실패 원인을 좁힐 수 있다는 장점이 있다.
-
-## 두 종류의 입력이 만나는 지점
-
-처리 흐름을 두 갈래로 그려 보자. 아래는 실행 코드가 아니라 데이터 흐름도다.
-
-```text
-스타일시트 문자열
-  -> CSS 파서
-  -> @theme, @utility, @custom-variant 등 환경 구성
-  -> 디자인 시스템
-                              \
-소스 파일 내용                  -> 후보 컴파일 -> CSS AST -> CSS 출력
-  -> 텍스트 추출기             /
-  -> 중복을 제거한 후보 목록
-```
-
-스타일시트 갈래는 클래스의 의미를 정한다. `red-500`이 어떤 색인지, `md`가 어떤 화면 크기인지, 사용자가 등록한 `badge`가 무엇인지 이 갈래에서 결정된다. 소스 갈래는 어떤 이름이 필요해 보이는지 알려 준다. `bg-red-500`이라는 문자열을 찾았다고 해서 그 문자열이 유효하다고 확정하는 것은 아니다.
-
-두 갈래를 분리하면 변경의 종류도 분리할 수 있다. 컴포넌트에 `grid`가 하나 추가되면 기존 환경에 후보를 추가할 수 있다. 반면 `--spacing`을 바꾸면 같은 `p-4`도 다른 환경에서 해석해야 한다. 실제 빌드 통합은 이 차이를 이용해 어떤 경우에 컴파일러를 다시 만들고 어떤 경우에 후보만 추가할지 판단한다. 실습에서는 스타일시트가 고정된 빌더를 만들고 후보만 누적하는 계약으로 이 차이를 드러낸다.
-
-[`packages/tailwindcss/src/index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L817-L850)의 짧은 연결부를 읽는다.
+먼저 `packages/tailwindcss/src/index.ts`에서 문자열을 받는 진입점을 읽겠습니다. 반환 타입과 준비 부분을 하나의 연속된 블록으로 보면 입력과 출력의 경계가 드러납니다.
 
 ```ts
+// =======================
+// 예제 1.1: CSS 문자열을 AST 빌더로 연결 (packages/tailwindcss/src/index.ts 820~833행)
+// =======================
+export async function compile(
+  css: string,
+  opts: CompileOptions = {},
+): Promise<{
+  sources: { base: string; pattern: string; negated: boolean }[]
+  root: Root
+  features: Features
+  build(candidates: string[]): string
+  buildSourceMap(): DecodedSourceMap
+}> {
   let ast = CSS.parse(css, { from: opts.from })
   let api = await compileAst(ast, opts)
   let compiledAst = ast
   let compiledCss = css
 ```
 
-문자열을 받는 공개 진입점과 AST를 받는 진입점이 분리되어 있다. 두 진입점이 있다는 사실은 통합 방식에 따라 입력 자료가 다를 수 있음을 보여 준다. 이미 CSS를 AST로 처리하는 도구는 문자열로 되돌렸다가 다시 파싱할 필요 없이 AST 경로를 이용할 수 있다. 이 부의 실습은 문자열 경로 하나를 사용하지만 원본을 읽을 때는 이 두 층을 구별한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L820-L833)
 
-같은 파일의 반환 객체에는 `build(newCandidates)`가 있다. 앞에서 준비한 `api`의 빌드 결과가 이전 AST와 같은 참조라면 기존 CSS 문자열을 반환한다. 단순히 한 후보를 한 문자열로 바꾸는 함수보다 수명이 긴 객체가 등장하는 이유다. 환경을 만드는 비용과 후보가 추가될 때의 비용을 다른 단계에 둘 수 있다.
+입력은 `css`와 `opts`입니다. 여기에는 React 컴포넌트나 DOM 요소가 없습니다. `CSS.parse`는 CSS 문자열을 트리로 바꾸고, `compileAst`는 그 트리에서 컴파일 환경을 준비합니다. 같은 이름의 '파싱'으로 묶어 부르기 쉽지만, 문자에서 노드를 만드는 작업과 그 노드의 Tailwind 지시문을 해석하는 작업은 다른 층에 놓여 있습니다.
 
-## CSS-first 설정은 무엇이 입력 언어가 된다는 뜻인가
+반환 타입의 `sources`와 `root`도 눈여겨볼 만합니다. 코어는 CSS에서 읽은 소스 설정을 바깥으로 돌려줍니다. 이 정보가 있다고 해서 코어 자신이 여기에서 폴더를 순회한다는 뜻은 아닙니다. 후보를 얻는 쪽이 어떤 경로를 살펴야 하는지 알려주는 계약입니다. 입력 CSS가 소스 탐색 정책을 표현하고, 실제 파일 처리는 그 정책을 이해하는 다른 층이 수행할 수 있습니다.
 
-CSS-first라는 표현에서 중요한 단어는 설정 파일의 확장자가 아니다. 색과 간격, 사용자 정의 유틸리티 같은 정보가 컴파일러가 읽는 CSS 안에 존재한다는 점이다. 우리가 직접 읽을 `@theme`는 브라우저가 그 이름 자체를 실행해서 유틸리티를 만드는 규칙이 아니다. 컴파일러가 소비하고 CSS 변수 선언으로 바꾸는 입력 구문이다.
+`from`은 원본 위치를 추적하는 데 쓰입니다. 파일명을 알고 있으면 오류와 소스 맵을 원본에 연결할 수 있지만, 메모리에 있는 CSS를 컴파일하는 데 반드시 파일이 필요한 것은 아닙니다. 따라서 이 부의 테스트는 파일 로딩 없이 작은 문자열만 넘길 수 있습니다. 환경 의존 기능이 선택적인 옵션으로 분리되어 있기 때문입니다.
 
-기본 진입 스타일시트인 [`packages/tailwindcss/index.css`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/index.css#L1-L5)는 짧아서 구조를 보기 좋다.
+이제 바로 이어지는 반환 객체를 봅니다. 준비해 둔 `api` 위에 문자열 출력용 `build`를 씌웁니다.
 
-```css
-@layer theme, base, components, utilities;
+```ts
+// =======================
+// 예제 1.2: AST가 달라졌을 때만 CSS를 다시 출력 (packages/tailwindcss/src/index.ts 835~855행)
+// =======================
+  return {
+    ...api,
+    build(newCandidates) {
+      let newAst = api.build(newCandidates)
 
-@import './theme.css' layer(theme);
-@import './preflight.css' layer(base);
-@import './utilities.css' layer(utilities);
+      if (newAst === compiledAst) {
+        return compiledCss
+      }
+
+      compiledCss = toCss(newAst, !!opts.from)
+      compiledAst = newAst
+
+      return compiledCss
+    },
+
+    buildSourceMap() {
+      return createSourceMap({
+        ast: compiledAst,
+      })
+    },
+  }
 ```
 
-여기서 읽어야 할 것은 클래스 이름보다 계층(layer)과 import의 관계다. 기본 테마, 기본 스타일, 유틸리티 삽입 위치가 한 파일에 전부 섞여 있지 않다. 최상위 파일이 각 책임을 가진 CSS 파일을 연결한다. 애플리케이션에서 `@import 'tailwindcss'`를 쓰는 경로는 이 연결 구조와 만난다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L835-L855)
 
-라이브러리의 `package.json`에서 JavaScript 진입점만 살펴보면 CSS-first 구조를 놓칠 수 있다. [`packages/tailwindcss/package.json`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/package.json#L19-L67)의 export에는 스타일 진입점과 CSS 파일들이 함께 나타난다. 같은 패키지 이름을 JavaScript에서 가져올 때와 CSS import에서 해석할 때 필요한 진입점이 다르다.
+여기서 `build`가 받는 것은 새 후보 배열입니다. 파일 내용 전체를 다시 파싱하지도 않고, CSS에서 테마를 다시 읽지도 않습니다. 이미 만든 `api`에 후보를 전달하고, 돌아온 AST를 문자열로 바꿉니다. 공개 함수가 두 단계인 이유가 이제 조금 보입니다. CSS가 정하는 환경은 상대적으로 오래 유지하고, 그 환경에 새 이름을 계속 추가하려는 구조입니다.
 
-실습의 입력은 전체 기본 테마를 가져오지 않는다. 테스트에 있는 작은 `@theme` 블록은 색 두 개, 간격 기준값, 이름 붙인 큰 간격, 중단점 하나만 정의한다. 이 선택은 설치를 간단히 하려는 편의뿐 아니라 관찰을 위한 제한이다. `bg-red-500`이 출력되는 이유를 기본값으로 돌리지 않고 입력 안의 `--color-red-500` 선언으로 직접 연결할 수 있다.
+`newAst === compiledAst`라는 비교에는 더 작은 약속도 들어 있습니다. 내부 빌더가 이전과 같은 참조를 돌려주면 문자열 출력도 다시 하지 않습니다. 두 트리를 깊게 비교하는 대신 내부에서 '출력이 달라지지 않았다'는 사실을 참조로 전달합니다. 이 비교가 안전하려면 내부 빌더가 그 참조 계약을 지켜야 합니다. 캐시는 바깥에서 임의로 붙인 장식이 아니라, 층 사이에서 주고받는 정보의 일부입니다.
 
-`@theme`를 일반적인 `:root`와 동일하게 생각해서도 안 된다. 둘 다 CSS 변수와 관련 있지만, `@theme`는 컴파일러의 이름 해석 공간에 정보를 등록한다. 브라우저가 아는 변수 선언과 컴파일러가 아는 토큰 목록은 서로 다른 자료구조다. 원본은 테마를 수집한 뒤 디자인 시스템을 만든다. 일반 CSS 변수 하나를 썼다는 이유로 모든 종류의 유틸리티 이름이 자동 등록되는 모델은 아니다.
+`buildSourceMap`도 마지막으로 만들어진 `compiledAst`를 읽습니다. 최초 입력의 트리만 기억했다면 변환된 출력 위치를 설명할 수 없었을 것입니다. CSS 문자열과 소스 맵은 서로 다른 결과이지만 같은 최신 트리에 기대고 있습니다. 상태를 어디에 보관해야 두 결과가 어긋나지 않는지 보여 주는 작은 예입니다.
 
-설정을 CSS에 적는다고 해서 JavaScript가 내부에서 사라지는 것도 아니다. 이 책의 기준 소스에는 모듈을 읽는 훅과 호환 계층이 있다. 이 장에서는 새 설정 방식과 호환 기능을 대립시키지 않는다. 핵심 경로를 CSS 중심으로 읽고, 호환 계층이 있다는 사실과 우리가 그 계층을 구현하지 않는다는 사실을 별도로 표시한다.
+## 기다려야 하는 것은 후보가 아니라 환경입니다
 
-## Oxide는 CSS 생성기인가
+왜 `compile`에는 `await`가 있고 `build`에는 없을까요? 단지 구현자가 비동기를 선호해서는 아닙니다. CSS를 준비하는 동안 외부 스타일시트나 모듈을 읽어야 할 수 있습니다. 그 경계는 `CompileOptions`에 명시되어 있습니다.
 
-Rust로 작성된 Oxide에서 먼저 찾을 구조체는 `Scanner`다. [`crates/oxide/src/scanner/mod.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L58-L129)에는 소스 목록, 파일 집합, 디렉터리 집합, 후보 집합, 수정 시각 정보가 있다. 이 상태들은 유틸리티의 색을 결정하는 데 필요한 자료가 아니다. 읽어야 할 텍스트를 찾고 중복 작업을 줄이는 데 필요한 자료다.
+```ts
+// =======================
+// 예제 1.3: 외부 로딩을 호출자에게 맡기는 옵션 (packages/tailwindcss/src/index.ts 55~84행)
+// =======================
+type CompileOptions = {
+  base?: string
+  from?: string
+  polyfills?: Polyfills
+  loadModule?: (
+    id: string,
+    base: string,
+    resourceHint: 'plugin' | 'config',
+  ) => Promise<{
+    path: string
+    base: string
+    module: Plugin | Config
+  }>
+  loadStylesheet?: (
+    id: string,
+    base: string,
+  ) => Promise<{
+    path: string
+    base: string
+    content: string
+  }>
+}
 
-더 안쪽의 `Extractor`는 이미 읽은 바이트를 받는다. [`extractor/mod.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L55-L140)는 CSS 변수 기계와 후보 기계를 따로 실행한다. 기계(machine)는 현재 바이트와 내부 상태를 바탕으로 다음 위치로 이동하는 작은 어휘 분석기다. 후보의 내용이 색상표에 존재하는지까지 판단하지 않는다.
+function throwOnLoadModule(): never {
+  throw new Error('No `loadModule` function provided to `compile`')
+}
 
-이 분리는 스캐너의 관대함을 설명한다. 일반 소스에는 `class`, `true`, 함수 이름, 문장 조각처럼 유틸리티가 아닌 단어가 많다. 추출기가 일부를 후보처럼 반환해도 뒤의 컴파일러가 등록된 루트와 값으로 해석하지 못하면 CSS는 생기지 않는다. 반대로 추출 단계에서 너무 엄격하게 거르면 나중 단계는 잃어버린 후보를 복구할 수 없다.
+function throwOnLoadStylesheet(): never {
+  throw new Error('No `loadStylesheet` function provided to `compile`')
+}
+```
 
-다만 관대하다는 말은 모든 문자를 아무렇게나 자른다는 뜻이 아니다. 원본은 문자열 경계와 괄호 균형을 검사하고 변형과 유틸리티가 붙어 있는지 확인한다. 이 장에서는 책임의 분리를 이해하고, 3장에서 실제 상태 기계를 읽는다. 스캐너를 정규식 하나로 요약하면 소스의 중요한 부분을 생략하게 된다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L55-L84)
 
-Rust로 작성되었다는 사실만으로 성능 향상 비율을 추측하지 않는다. 이 부는 벤치마크를 실행하지 않는다. 확인한 것은 바이트 슬라이스를 사용하고, 추출과 파일 검색에 맞는 자료구조를 두며, 결과를 TypeScript 컴파일러와 연결한다는 구조다. 언어 선택의 동기를 설명하는 것과 측정하지 않은 속도를 주장하는 것은 다른 일이다.
+`loadStylesheet`는 식별자와 기준 경로를 받아 `path`, `base`, `content`를 돌려줍니다. 실제 내용만 있으면 충분해 보이지만, 불러온 파일 안에 다시 상대 경로 import가 있을 수 있습니다. 그래서 다음 해석의 기준인 `base`도 필요합니다. `path`는 어떤 파일에서 왔는지를 알리고, `content`는 파서가 읽을 입력을 제공합니다. 비슷해 보이는 세 필드가 서로 다른 질문에 답하고 있습니다.
 
-## TypeScript 코어가 맡는 일
+기본 함수는 파일 시스템을 임의로 뒤지지 않고 오류를 냅니다. 로더를 주지 않았는데 `@import`를 넣으면 '알아서' 환경을 추측하는 대신 필요한 기능이 빠졌다고 알려줍니다. 이 선택 덕분에 코어는 특정 작업 디렉터리나 패키지 해석 정책을 자기 규칙으로 삼지 않습니다. 메모리에서 CSS를 공급하는 테스트도, 실제 파일을 읽는 통합도 같은 컴파일 경로를 사용할 수 있습니다.
 
-[`design-system.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/design-system.ts#L62-L108)에서 테마를 받아 유틸리티와 변형을 만들고 파싱 결과를 저장하는 맵을 구성한다. 디자인 시스템(design system)은 여기서 단순한 색상표의 별칭이 아니다. 후보의 문법을 해석하고 해당 후보를 CSS로 생성할 수 있는 환경 전체다.
+`loadModule`에는 `plugin`과 `config`라는 자원 힌트도 있습니다. 두 종류의 모듈이 있다는 사실만 여기서 알아두면 됩니다. 코어는 호환 계층이 필요로 하는 외부 코드를 부를 통로를 제공하지만, 이 장의 클래스 생성 경로를 이해하기 위해 그 전체 호환 계층부터 읽을 필요는 없습니다. 경계의 타입을 먼저 읽으면 지금 따라가야 할 코드와 잠시 남겨둘 코드를 구별할 수 있습니다.
 
-그 환경에는 실패한 후보 집합도 있다. 실패가 무조건 예외라는 생각으로 보면 이 집합은 이상해 보일 수 있다. 그러나 스캐너가 넓게 찾은 문자열을 넣는 경로에서는 유효하지 않은 후보가 정상적으로 등장한다. 같은 불필요한 단어를 반복해서 파싱하지 않도록 실패 결과도 환경 안에 기억할 수 있다.
+환경 준비가 끝나면 후보는 이미 메모리에 있는 테마와 등록 목록을 사용합니다. 이 경로에는 로더를 기다리는 호출이 없으므로 `build`는 동기식으로 결과를 반환할 수 있습니다. 비동기 여부를 함수 이름이나 크기로 판단하기보다, 어떤 외부 자원을 필요로 하는지로 판단한 설계입니다. 다른 도구를 만들 때도 초기 준비와 반복 작업의 수명을 나누는 데 옮겨 쓸 수 있습니다.
 
-[`compile.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L11-L119)의 `compileCandidates`는 후보들을 파싱하고, 각 후보가 만드는 AST를 모으며, 변형과 속성 순서 정보를 이용해 정렬한다. 원본이 이름 하나에 후보 하나만 가정하지 않는 점도 중요하다. 등록된 유틸리티의 루트가 겹칠 수 있기 때문에 한 문자열에서 여러 해석과 생성 결과를 검토할 수 있다.
+## CSS-first는 설정을 읽는 순서를 바꿉니다
 
-이 부의 구현은 그 구조를 축소한다. 후보 하나에서 해석 하나를 선택하고 유틸리티 생성 함수도 하나만 호출한다. 대신 테마를 찾지 못했을 때 출력하지 않는 계약, 임의 값을 받는 계약, 변형을 안쪽부터 적용하는 계약은 유지한다. 무엇을 생략했는지 자료구조 차원에서 말할 수 있어야 작은 구현을 원본과 혼동하지 않는다.
+**CSS-first 설정(CSS-first configuration)**이라는 말을 파일 확장자 취향으로만 받아들이면 중요한 부분을 놓칩니다. 원본에서는 CSS 안의 지시문을 읽어서 테마, 유틸리티, 변형, 소스 경로를 준비합니다. 그 환경이 만들어진 다음에 클래스 후보가 해석됩니다. 입력 언어 안에 환경을 만드는 구문이 들어 있다는 뜻입니다.
 
-## 통합 패키지는 같은 이름의 다른 컴파일러가 아니다
+내부 `parseCss`의 시작에는 그 환경을 담을 자료들이 모여 있습니다.
 
-빌드 도구 통합을 읽을 때는 패키지 이름의 개수만큼 핵심 알고리즘이 복제되었다고 생각하지 않는다. Vite, PostCSS, CLI는 파일과 변경 이벤트를 얻는 방식이 다르고 결과를 돌려주는 방식도 다르다. 그 차이를 코어 바깥에서 연결한다.
+```ts
+// =======================
+// 예제 1.4: import를 처리하고 컴파일 환경을 모을 자리 준비 (packages/tailwindcss/src/index.ts 151~167행)
+// =======================
+  let features = Features.None
+  ast = [contextNode({ base }, ast)] as AstNode[]
 
-[`packages/@tailwindcss-vite/package.json`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-vite/package.json#L24-L41)에는 `@tailwindcss/node`, `@tailwindcss/oxide`, `tailwindcss` 의존성이 있다. 진입점인 [`src/index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-vite/src/index.ts#L1-L96)는 Node 쪽 컴파일 함수와 Oxide의 `Scanner`, Vite의 플러그인 타입을 함께 가져온다. 반환형도 `Plugin[]`다. Vite의 해석기와 환경, 개발 서버에 연결하는 책임이 이 층에 있다.
+  features |= await substituteAtImports(ast, base, loadStylesheet, 0, from !== undefined)
 
-Vite에 연결한다는 말은 CSS 생성 규칙을 Vite가 정의한다는 뜻이 아니다. Vite는 import와 모듈을 어떻게 해석하는지 알고 있다. Tailwind 코어는 어떤 후보가 어떤 선언을 만드는지 알고 있다. 통합은 서로의 지식을 전달할 수 있는 함수를 제공한다. 그래서 별칭이나 프로젝트 해석 규칙을 컴파일러 내부에 하드코딩하는 대신 빌드 환경의 해석기를 사용한다.
+  let important = null as boolean | null
+  let theme = new Theme()
+  let customVariants = new Map<string, (designSystem: DesignSystem) => void>()
+  let customVariantDependencies = new Map<string, Set<string>>()
+  let customUtilities: ((designSystem: DesignSystem) => void)[] = []
+  let firstThemeRule = null as StyleRule | null
+  let utilitiesNode = null as AtRule | null
+  let variantNodes: AtRule[] = []
+  let sources: { base: string; pattern: string; negated: boolean }[] = []
+  let inlineCandidates: string[] = []
+  let ignoredCandidates: string[] = []
+  let root = null as Root
+```
 
-[`packages/@tailwindcss-postcss/package.json`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-postcss/package.json#L24-L43)은 PostCSS 자체와 코어 연결 패키지들을 의존한다. [`src/index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-postcss/src/index.ts#L1-L94)에서는 PostCSS AST와 Tailwind AST 사이를 변환하는 함수를 가져오고, `postcssPlugin`과 `Once` 훅을 구성한다. 입력과 출력이 이미 PostCSS의 트리라서 AST 경로가 유용한 경우다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L151-L167)
 
-같은 파일 앞부분의 캐시 항목에는 입력 CSS, 컴파일러, 스캐너, 변환된 AST가 함께 있다. 이 목록은 통합이 단순히 `compile` 한 번을 감싼 함수만은 아니라는 증거다. 빌드 도구가 같은 파일을 반복해서 처리할 때 어떤 상태를 재사용할지 결정한다. 코어의 후보 캐시와 통합의 파일별 캐시는 수명과 키가 다르다.
+첫 번째 `await`는 import를 대체하는 데 쓰입니다. import로 들어온 CSS 안에도 `@theme`나 `@utility`가 있을 수 있으므로, 환경을 모으기 전에 그 내용을 같은 처리 흐름 안으로 가져와야 합니다. 순서를 뒤집으면 현재 파일에 직접 쓴 정의는 보이는데 불러온 정의는 늦게 나타나는 문제가 생깁니다. 코드는 먼저 입력을 펼치고 그다음 의미를 모으는 순서를 택했습니다.
 
-[`packages/@tailwindcss-cli/package.json`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-cli/package.json#L17-L39)은 `tailwindcss` 실행 파일을 등록한다. [`commands/build/index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-cli/src/commands/build/index.ts#L1-L80)의 옵션은 입력, 출력, 감시, 최적화, 작업 디렉터리, 소스 맵처럼 명령행 경계에 필요한 정보를 받는다. CLI의 책임은 터미널 사용자의 입력을 읽고 파일이나 표준 출력으로 결과를 보내는 것이다.
+`theme` 하나만 만드는 것이 아니라 `customVariants`, `customUtilities`, `sources`, `inlineCandidates`, `ignoredCandidates`를 따로 만듭니다. 모두 CSS에서 읽은 정보이지만 나중에 쓰이는 시점과 방식이 다릅니다. 사용자 정의 유틸리티는 등록 함수로, 인라인 후보는 이름 목록으로, 소스는 기준 경로가 있는 패턴으로 보관합니다. 입력이 같다는 이유로 결과 자료까지 한 종류로 뭉치지 않습니다.
 
-마지막으로 [`packages/@tailwindcss-node/src/compile.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/@tailwindcss-node/src/compile.ts#L1-L106)를 읽으면 공통 연결층이 보인다. 이 파일은 코어의 `compile`을 다른 이름으로 가져오고 `loadModule`, `loadStylesheet`를 가진 옵션을 만들어 전달한다. Node의 파일과 모듈 해석을 코어에 주입하는 것이다. 여러 통합이 같은 로더 기능을 매번 새로 구현하지 않아도 된다.
+`firstThemeRule`과 `utilitiesNode`는 값 저장소가 아니라 나중에 출력을 끼워 넣을 위치입니다. 테마의 의미를 모으는 것과 테마 변수의 출력 위치를 기억하는 것도 분리되어 있습니다. 스타일시트에서 지시문이 사라진 뒤 결과가 어디에 있어야 하는지는 CSS의 다른 규칙과도 연결되므로, 단순히 문자열 끝에 결과를 붙일 수 없습니다.
 
-## import 로더를 코어 밖에 두는 이유
+이 부분을 읽으면 CSS-first의 의미가 조금 더 구체적이 됩니다. 사용자 정의 정보를 읽을 문법이 CSS와 나란히 있고, 그 정보는 컴파일 환경으로 옮겨집니다. 지시문의 원래 텍스트가 최종 출력까지 그대로 남을 필요는 없습니다. 우리가 `@theme`를 적었다고 브라우저가 Tailwind 테마를 실행하는 것이 아니라, 빌드 과정에서 그 지시문을 이해한 결과를 브라우저에 보내는 것입니다.
 
-코어의 `CompileOptions`에는 스타일시트를 읽는 함수가 선택적으로 들어간다. [`index.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L47-L82)에서 기본 함수는 실제로 파일을 찾는 대신 로더가 없다는 오류를 낸다. 따라서 코어 `compile`에 import가 있는 CSS를 주었다고 해서 임의의 파일 시스템 규칙으로 자동 해결되는 것은 아니다.
+여기에서 일반 CSS 변수와 테마 변수도 구별해야 합니다. `:root`에 변수를 선언하는 것만으로는 그 이름이 자동으로 모든 유틸리티의 토큰이 되는 계약을 읽을 수 없습니다. 유틸리티가 어떤 네임스페이스를 조회하는지는 테마 등록과 생성 함수가 정합니다. 5장에서 이 구분을 자세히 읽겠습니다. 지금은 브라우저가 읽는 선언과 컴파일러가 등록하는 환경이 겹치면서도 같지는 않다는 점을 기억하면 됩니다.
 
-이 설계 덕분에 해석 정책을 호출 환경이 제공할 수 있다. 테스트는 메모리에 있는 CSS 문자열을 반환하는 로더를 사용할 수 있고, Node 통합은 파일을 읽을 수 있으며, 빌드 도구는 자체 해석 규칙을 반영할 수 있다. 코어가 파일을 찾는 방법을 하나로 정해 버리면 이러한 환경마다 코어를 수정해야 한다.
+## 디자인 시스템은 해석의 수명입니다
 
-실습은 이 경계를 줄인다. import가 없는 CSS를 입력으로 받으며 `@import`가 들어오면 지원하지 않는 지시문이라는 오류를 낸다. 누락된 로더를 임시로 흉내 내거나 기본 테마를 몰래 주입하지 않는다. 학습용 프로그램의 입력 계약을 좁히는 것이 원본의 책임 분리를 더 잘 보여 준다.
+테마를 모으면 `buildDesignSystem`이 유틸리티와 변형을 준비합니다. 이름만 보면 거대한 전역 객체처럼 느껴지지만, 시작 부분은 함수 호출마다 새 환경을 만드는 코드입니다.
 
-원본 테스트도 이 경계를 확인하는 데 도움이 된다. [`index.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.test.ts#L109-L145)는 스타일시트 로더를 전달해 import를 처리하는 사례를 담고 있다. API를 추측해서 테스트에 끼워 맞추는 대신 이런 호출부를 먼저 읽으면 로더가 돌려주는 `path`, `base`, `content`의 역할을 구분할 수 있다.
+```ts
+// =======================
+// 예제 1.5: 한 테마에 묶인 등록 목록과 파싱 캐시 (packages/tailwindcss/src/design-system.ts 70~80행)
+// =======================
+export function buildDesignSystem(
+  theme: Theme,
+  utilitiesSrc?: SourceLocation | undefined,
+): DesignSystem {
+  let utilities = createUtilities(theme)
+  let variants = createVariants(theme)
 
-## 작은 프로그램으로 옮기는 순서
+  let parsedVariants = new DefaultMap((variant) => parseVariant(variant, designSystem))
+  let parsedCandidates = new DefaultMap((candidate) =>
+    Array.from(parseCandidate(candidate, designSystem)),
+  )
+```
 
-먼저 CSS 문자열을 구조로 바꾼다. CSS를 문자열 상태로 둔 채 `@apply`를 정규식으로 제거하면 중첩 규칙과 문자열 안의 세미콜론을 구별하기 어렵다. 작은 AST라도 만든 뒤 변환해야 다음 단계의 책임이 좁아진다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/design-system.ts#L70-L80)
 
-다음으로 소스 문자열에서 후보를 찾는다. 이 단계는 테마를 받지 않는다. 스캐너에 테마 인자를 넣고 싶어진다면 유효성 판단을 너무 앞에서 하려는 것은 아닌지 점검한다. 스캐너 테스트에는 유효한 클래스뿐 아니라 일반 단어가 섞인 입력도 포함한다.
+`createUtilities(theme)`와 `createVariants(theme)`가 같은 테마를 받습니다. 색과 간격은 유틸리티 쪽에서, 중단점은 변형 쪽에서 필요하지만 둘 다 같은 환경의 일부입니다. 그 아래의 `parsedVariants`와 `parsedCandidates`도 함수 안에 만들어집니다. 따라서 후보 문자열만 캐시 키로 쓰더라도 다른 테마를 가진 디자인 시스템과 결과를 공유하지 않습니다.
 
-그다음 후보를 분해하고 값을 해석한다. `hover:md:bg-red-500/50`을 하나의 정규식으로 선언까지 바꾸지 않는다. 변형 목록, 루트, 값, 수정자(modifier), 중요 표시를 먼저 분리한 뒤 유틸리티 생성 함수가 필요한 조각만 사용하게 한다.
+여기서 **캐시(cache)**의 안전성은 키 목록만 읽어서 판단할 수 없다는 사실을 배울 수 있습니다. '키가 문자열 하나니까 테마가 바뀌면 틀리지 않을까'라는 질문은 맞는 출발점입니다. 하지만 이 캐시가 어떤 객체 안에 있고, 그 객체를 언제 새로 만드는지를 함께 봐야 답할 수 있습니다. 원본은 해석 환경과 캐시의 수명을 맞춥니다. 환경이 달라진 두 빌더가 서로의 실패 결과를 물려받지 않습니다.
 
-마지막으로 규칙을 정렬하고 생성 위치에 넣는다. 소스에서 우연히 먼저 읽힌 파일이 스타일 우선순위를 결정하지 않게 하는 단계다. 캐시는 이 흐름이 제대로 동작한 뒤 같은 환경에서 같은 후보를 다시 해석하지 않도록 추가한다. 빠른 오답을 만들기 전에 캐시 없이도 설명 가능한 정답 경로가 있어야 한다.
+또 하나 눈에 띄는 점은 후보 파싱 결과를 `Array.from`으로 받는다는 것입니다. 파서가 하나의 객체만 돌려준다는 가정이 없습니다. 이름과 값의 경계가 여러 등록 루트와 맞을 수 있으므로 여러 후보를 검토할 여지를 남깁니다. 처음부터 `parse`를 '문자열 하나에서 정답 하나를 고르는 함수'로 생각하면 나중의 배열과 반복문이 불필요해 보일 수 있습니다.
 
-## 원본과의 차이
+생성 결과의 캐시는 한 단계 더 안쪽에 있습니다. 이 부분도 짧게 읽어 두겠습니다.
 
-- 실습은 파일 시스템 자동 탐색과 감시를 하지 않는다. 호출자가 소스 텍스트를 전달한다.
-- 실제 통합 패키지의 Vite 훅, PostCSS AST 변환, CLI 입출력을 구현하지 않는다. 코어 입출력 경계만 재현한다.
-- 기본 테마와 Preflight를 자동으로 불러오지 않는다. 비교 테스트가 필요한 토큰을 명시한다.
-- import 및 JavaScript 모듈 로더, 호환 설정과 플러그인 계층을 생략한다.
-- 미니 컴파일러는 동기식이다. 원본처럼 비동기 로딩을 기다릴 작업이 없기 때문이다.
+```ts
+// =======================
+// 예제 1.6: 후보로 만든 AST에 남은 함수와 변형 처리 (packages/tailwindcss/src/design-system.ts 82~106행)
+// =======================
+  let compiledAstNodes = new DefaultMap<number>((flags) => {
+    return new DefaultMap<Candidate>((candidate) => {
+      let ast = compileAstNodes(candidate, designSystem, flags)
 
-이 목록은 빠진 기능을 숨기기 위한 면책 문구가 아니다. 같은 이름의 기능을 어느 층에서 다시 구현해야 하는지 알려 주는 지도다. 예를 들어 파일 감시를 추가하고 싶다면 후보 파서를 수정하는 것이 아니라 소스 목록과 빌더의 수명을 관리하는 바깥 층이 필요하다.
+      try {
+        let nodes = ast.map((value) => value.node)
 
-## 정리와 연습 문제
+        // Arbitrary values (`text-[theme(--color-red-500)]`) and arbitrary
+        // properties (`[--my-var:theme(--color-red-500)]`) can contain function
+        // calls so we need evaluate any functions we find there that weren't in
+        // the source CSS.
+        substituteFunctions(nodes, designSystem)
 
-유틸리티 CSS를 내부 구현 관점에서 보면 여러 입력을 하나의 CSS 출력으로 연결하는 컴파일 파이프라인이다. CSS는 의미를 정하는 환경을 만들고, 소스 텍스트는 필요한 후보를 제공한다. Rust Oxide와 TypeScript 코어의 경계, 코어와 통합 패키지의 경계는 이 서로 다른 책임을 반영한다.
+        // JS plugins might contain an `@variant` inside a generated utility
+        substituteAtVariant(nodes, designSystem)
+      } catch (err) {
+        // If substitution fails then the candidate likely contains a call to
+        // `theme()` that is invalid which may be because of incorrect usage,
+        // invalid arguments, or a theme key that does not exist.
+        return []
+      }
 
-1. 소스에 `p-4`를 추가했을 때와 `--spacing`을 바꿨을 때 다시 해야 하는 작업을 나누어 적는다. 해답 방향은 후보 목록의 변화와 해석 환경의 변화를 구분하는 것이다.
-2. 메모리 안의 CSS만 사용하는 테스트에서 import 로더를 만드는 방법을 설계한다. 해답 방향은 파일을 실제로 만들지 않고 식별자에 따라 `path`, `base`, `content`를 돌려주는 함수를 생각하는 것이다.
-3. PostCSS 통합이 문자열 대신 AST 경로를 이용할 때 줄일 수 있는 작업을 설명한다. 해답 방향은 직렬화와 재파싱의 왕복을 찾아보는 것이다.
-4. 스캐너가 `className` 같은 단어를 반환했다고 실패로 처리해야 하는지 판단한다. 해답 방향은 잘못된 후보를 거르는 단계가 어디인지, 너무 이른 거절이 어떤 정보를 잃는지 따져 보는 것이다.
+      return ast
+    })
+  })
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/design-system.ts#L82-L106)
+
+후보를 AST로 바꾼 뒤에도 `substituteFunctions`가 한 번 더 등장합니다. 입력 CSS의 함수는 이미 처리했을 수 있지만, 임의 값 안의 `theme(...)`는 후보를 읽는 순간에야 새로 만들어집니다. 같은 종류의 변환이 두 군데 있다고 바로 중복으로 볼 수 없는 이유입니다. 노드가 태어난 시점이 다르기 때문에 필요한 처리 시점도 달라집니다.
+
+이 안의 `catch`는 모든 오류를 감추자는 일반 규칙이 아닙니다. 주석이 설명하듯 후보 안의 함수가 잘못 사용되었거나 필요한 테마 키가 없을 수 있습니다. 그 후보를 생성할 수 없다는 뜻으로 빈 배열을 반환합니다. 뒤에서 볼 `@apply`는 이 실패를 다시 명시적인 오류로 바꿀 수 있습니다. 같은 내부 실패라도 호출자가 갖고 있는 의도에 따라 바깥의 처리 방식이 달라집니다.
+
+## 클래스처럼 보이는 단어를 믿지 않습니다
+
+소스 탐색과 컴파일을 한 함수로 합치지 않은 이유는 실패 경로에서 더 분명해집니다. Rust 추출기는 클래스 속성의 최종 값을 계산하지 않고 텍스트에서 후보를 찾습니다. 어떤 단어가 스타일 이름인지 확신할 수 없는 단계입니다. 그러므로 코어가 받은 후보에는 처음부터 무효한 이름이 섞여 있습니다.
+
+원본은 이를 예외적인 시스템 고장으로 취급하지 않습니다. `compileCandidates`의 첫 반복문은 이전에 실패한 후보와 이번에 해석하지 못한 후보를 건너뜁니다.
+
+```ts
+// =======================
+// 예제 1.7: 후보 검토와 실패 통지의 분리 (packages/tailwindcss/src/compile.ts 26~40행)
+// =======================
+  // Parse candidates and variants
+  for (let rawCandidate of rawCandidates) {
+    if (designSystem.invalidCandidates.has(rawCandidate)) {
+      onInvalidCandidate?.(rawCandidate)
+      continue // Bail, invalid candidate
+    }
+
+    let candidates = designSystem.parseCandidate(rawCandidate)
+    if (candidates.length === 0) {
+      onInvalidCandidate?.(rawCandidate)
+      continue // Bail, invalid candidate
+    }
+
+    matches.set(rawCandidate, candidates)
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L26-L40)
+
+`onInvalidCandidate`는 선택적 콜백입니다. 컴파일러는 어떤 이름이 실패했는지 알려줄 수 있지만, 그 이름 때문에 전체 처리를 중단할지는 이 코드만으로 정하지 않습니다. 소스에서 넓게 모은 단어라면 무시할 수 있고, 사용자가 명시적으로 요구한 이름이라면 오류로 만들 수 있습니다. 검증과 실패 정책을 분리하면 같은 컴파일 함수를 여러 진입점에서 쓸 수 있습니다.
+
+이 코드는 스캐너가 느슨하니 컴파일러도 무엇이든 허용한다는 뜻이 아닙니다. 오히려 앞에서 정보를 넓게 보존했으므로 뒤에서는 등록된 루트와 문법, 값, 변형을 확인해야 합니다. `bg-missing`은 색 이름처럼 생겨도 값이 없으면 CSS를 만들지 못합니다. 형태를 읽었다는 성공과 실제 선언을 생성했다는 성공을 구별해야 합니다.
+
+실습의 `01-utility-css-and-v4/reading-pipeline.test.ts`는 실제 패키지에 `flex`와 알 수 없는 단어를 함께 넣습니다. 기대하는 것은 정상 후보의 규칙이 남고, 알 수 없는 이름의 규칙이 생기지 않는다는 것입니다. 이 테스트를 미니 컴파일러가 아니라 실제 패키지로 실행하면, '발견된 모든 단어가 출력되어야 한다'는 잘못된 가정을 바로 확인할 수 있습니다.
+
+## build는 교체가 아니라 추가입니다
+
+처음의 질문으로 돌아가 보겠습니다. 빌더가 준비한 환경 안에서 무엇을 기억하는지 보면 두 호출의 관계가 완성됩니다.
+
+```ts
+// =======================
+// 예제 1.8: 빌더가 기억하는 후보와 출력 상태 (packages/tailwindcss/src/index.ts 726~744행)
+// =======================
+  // Track all invalid candidates
+  function onInvalidCandidate(candidate: string) {
+    designSystem.invalidCandidates.add(candidate)
+  }
+
+  // Track all valid candidates, these are the incoming `rawCandidate` that
+  // resulted in a generated AST Node. All the other `rawCandidates` are invalid
+  // and should be ignored.
+  let allValidCandidates = new Set<string>()
+  let compiled = null as AstNode[] | null
+  let previousAstNodeCount = 0
+  let defaultDidChange = false
+
+  for (let candidate of inlineCandidates) {
+    if (!designSystem.invalidCandidates.has(candidate)) {
+      allValidCandidates.add(candidate)
+      defaultDidChange = true
+    }
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L726-L744)
+
+실패한 후보는 디자인 시스템의 집합에, 들어온 후보는 `allValidCandidates`에 기억합니다. 이 변수 이름만 보고 집합에 들어가는 순간 모든 후보가 검증되었다고 읽지는 않아야 합니다. 실제 추가는 컴파일 전에도 일어나고, 뒤에서 실패하면 별도의 무효 집합이 그 이름을 거릅니다. 이름보다 삽입 시점과 사용 시점을 함께 읽는 편이 정확합니다.
+
+반환된 `build`의 핵심 추가 경로는 다음과 같습니다.
+
+```ts
+// =======================
+// 예제 1.9: 새 이름과 외부 CSS 변수 사용을 누적 (packages/tailwindcss/src/index.ts 760~784행)
+// =======================
+      let didChange = defaultDidChange
+      let didAddExternalVariable = false
+      defaultDidChange = false
+
+      // Add all new candidates unless we know that they are invalid.
+      let prevSize = allValidCandidates.size
+      for (let candidate of newRawCandidates) {
+        if (!designSystem.invalidCandidates.has(candidate)) {
+          if (candidate[0] === '-' && candidate[1] === '-') {
+            let didMarkVariableAsUsed = designSystem.theme.markUsedVariable(candidate)
+            didChange ||= didMarkVariableAsUsed
+            didAddExternalVariable ||= didMarkVariableAsUsed
+          } else {
+            allValidCandidates.add(candidate)
+            didChange ||= allValidCandidates.size !== prevSize
+          }
+        }
+      }
+
+      // If no new candidates were added, we can return the original CSS. This
+      // currently assumes that we only add new candidates and never remove any.
+      if (!didChange) {
+        compiled ??= optimizeAst(ast, designSystem, opts.polyfills)
+        return compiled
+      }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L760-L784)
+
+이 반복문에는 삭제가 없습니다. `build(['flex'])` 다음에 `build(['grid'])`를 호출하면 두 번째 배열이 전체 목록을 대체하지 않습니다. 새 후보가 누적됩니다. `build([])` 역시 비우라는 명령이 아니라 추가할 후보가 없다는 뜻입니다. 주석도 새 후보를 추가하기만 하고 제거하지 않는다는 가정을 명시합니다.
+
+이 계약을 놓치면 개발 도구에서 이상한 버그를 만들기 쉽습니다. 화면에서 클래스를 지운 뒤 빈 배열을 넣고 CSS가 비워지기를 기대할 수 있기 때문입니다. 하지만 이 함수는 문서의 현재 상태를 완전히 동기화하는 API가 아닙니다. 계속 들어오는 후보를 모으는 빌더입니다. 제거까지 반영한 새로운 결과가 필요하면 새 환경에서 전체 후보를 넣는 경계를 생각해야 합니다.
+
+반복문 안에서 `--`로 시작하는 문자열은 또 다르게 처리됩니다. 이것은 유틸리티 이름이 아니라 외부에서 사용된 CSS 변수일 수 있습니다. 해당 변수를 사용했다고 테마에 표시하고, 출력이 바뀔 필요가 있는지 기록합니다. 클래스 하나가 새로 생기지 않아도 남겨야 할 변수 집합이 바뀔 수 있습니다. '출력 변경은 규칙 개수 변경뿐'이라는 단순한 판단을 피하기 위한 분기입니다.
+
+이미 있던 후보만 들어오면 `didChange`가 거짓으로 남고, 준비된 AST를 반환합니다. 앞에서 본 공개 `build`의 참조 비교가 이 결과를 받아 문자열 출력도 건너뜁니다. 안쪽에서는 변화가 없다는 사실을 알고, 바깥에서는 그 사실을 참조로 전달받습니다. 서로 다른 층이 같은 후보를 다시 검사하지 않으면서 각자의 비용을 줄입니다.
+
+실제 패키지 테스트는 첫 호출에서 `flex`, 다음 호출에서 `grid`를 넣고 마지막에 빈 배열을 넣습니다. 최종 결과에 두 선언이 남고 빈 호출이 결과를 지우지 않는지 확인합니다. 미니 컴파일러의 `compiler.test.ts`에도 같은 추가 흐름을 손으로 따라가는 테스트가 있습니다. 짧은 경로에서 집합이 커지는 모습을 확인한 뒤 이 원본으로 돌아오면, 변수 사용 추적과 캐시를 포함한 실제 계약이 더 잘 보입니다.
+
+## 생성 위치가 없으면 무엇을 해야 할까요
+
+빌더에는 후보를 처리하기 전에 확인하는 조건이 두 개 더 있습니다. 이름 목록이 들어왔다고 언제나 유틸리티를 출력하는 것은 아닙니다.
+
+```ts
+// =======================
+// 예제 1.10: 기능과 유틸리티 삽입 위치에 따른 빠른 반환 (packages/tailwindcss/src/index.ts 746~758행)
+// =======================
+  return {
+    sources,
+    root,
+    features,
+    build(newRawCandidates: string[]) {
+      if (features === Features.None) {
+        return input
+      }
+
+      if (!utilitiesNode) {
+        compiled ??= optimizeAst(ast, designSystem, opts.polyfills)
+        return compiled
+      }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L746-L758)
+
+Tailwind 기능이 전혀 없는 입력이면 처음 AST를 반환합니다. 일반 CSS를 받았다는 이유만으로 불필요한 변환 결과를 만들 필요가 없습니다. `Features`는 어떤 기능을 사용했는지 기록한 비트 집합이며, 여기에서는 처리할 일이 있었는지를 빠르게 판단하는 데 쓰입니다. 등록된 기능의 종류를 숫자 하나로 함께 기록하되, 출력 정책은 필요한 지점에서 정합니다.
+
+다음 조건은 `utilitiesNode`의 유무입니다. `@tailwind utilities`가 없으면 후보를 새로 생성해 넣을 자리가 없으므로 준비된 AST를 최적화해서 반환합니다. 그렇다고 CSS 안의 `@apply`까지 무시하는 것은 아닙니다. `@apply` 대체는 빌더가 반환되기 전의 준비 단계에서 이미 수행됩니다. '후보를 생성할 위치가 없다'와 '아무 Tailwind 기능도 처리하지 않는다'는 다른 상황입니다.
+
+따라서 `.button { @apply flex; }`라는 입력은 명시적으로 요구한 선언을 펼칠 수 있으면서, 나중에 `build(['grid'])`로 들어온 후보는 별도 규칙으로 넣지 않을 수 있습니다. 이 차이는 실제 패키지 테스트에서 확인합니다. 함수 하나를 읽을 때도 반환 직전의 상태가 어떻게 만들어졌는지 거슬러 올라가야 한다는 예입니다.
+
+이제 `compile`과 `build`의 경계는 단순한 성능 요령 이상으로 보입니다. 앞 단계는 CSS 지시문을 해석하고 환경과 위치를 준비합니다. 뒤 단계는 그 환경에 들어온 후보와 변수 사용을 누적해 필요한 출력만 갱신합니다. 두 단계의 책임이 달라서 오류를 보고하는 시점도, 캐시의 수명도, 동기와 비동기의 경계도 달라집니다.
+
+## 정리하면
+
+- `compile(css)`는 CSS를 파싱하고 해석 환경을 준비하며, `build(candidates)`는 그 환경에 후보를 추가합니다.
+- 외부 스타일시트와 모듈 로딩은 옵션으로 주입됩니다. 그래서 환경 준비는 비동기이고 후보 빌드는 동기입니다.
+- 테마와 등록 목록, 후보 캐시는 한 디자인 시스템의 수명을 공유합니다.
+- 무효한 후보를 알리는 일과 전체 작업을 실패시키는 정책은 분리되어 있습니다.
+- 빌더는 후보를 누적하고, 같은 AST 참조로 출력이 변하지 않았다는 사실을 전달합니다.
+
+제가 이 진입점에서 배운 것은 빠른 코드를 만드는 방법보다, 무엇을 다시 해야 하는지 정확히 나누는 방법입니다. 입력이 조금 바뀌었다고 모든 것을 처음부터 할 필요는 없지만, 환경이 바뀌었는데 후보 캐시만 믿어도 안 됩니다. 두 종류의 변화를 다른 함수 호출로 표현한 덕분에 그 구분이 코드 밖에서도 보입니다.
+
+다음 장에서는 가장 먼저 호출된 `CSS.parse` 안으로 들어갑니다. 세미콜론 하나가 언제 선언의 끝이고 언제 값의 일부인지, 그 판단이 어떻게 이후의 모든 변환을 지탱하는지 읽겠습니다.

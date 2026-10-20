@@ -1,173 +1,478 @@
-# 2장. CSS를 문자열이 아니라 트리로 다루기
+# 2장. 세미콜론을 만나도 멈추지 않는 파서
 
-## 이 장의 질문
+저는 CSS 파서를 읽기 전에는 `@apply`를 처리하는 일이 문자열 치환에 가까울 것이라고 생각했습니다. 지시문 뒤의 클래스들을 찾고, 대응하는 선언을 넣으면 될 것 같았습니다. 그런데 `content: "a;}:b"`라는 선언 하나를 놓고 보니 첫 단계부터 질문이 생겼습니다. 세미콜론에서 자르면 문자열이 끊기고, 닫는 중괄호에서 멈추면 규칙이 너무 일찍 끝납니다. 우리가 찾던 문자가 값 안에도 들어 있습니다.
 
-`@apply`를 CSS 선언들로 바꾸려면 먼저 어떤 단위로 CSS를 읽어야 하는가. 세미콜론으로 문자열을 나누는 것만으로는 충분하지 않다. 이 장에서는 문자열과 괄호의 상태를 추적하는 작은 CSS 파서를 만들고, 만들어진 트리를 순회해서 바꾸고, 다시 CSS로 출력한다. 끝에서는 파서와 변환기와 출력기가 서로 무엇을 보장해야 하는지 설명할 수 있다.
+Tailwind의 `css-parser.ts`는 이 문제를 해결한 뒤에야 다른 단계로 넘어갑니다. 문자마다 의미를 정하는 대신, 그 문자가 지금 어느 문맥 안에 있는지를 기억합니다. 이 장에서는 실제 파서의 상태와 AST의 모양을 읽고, 그 트리를 수정하는 순회기까지 따라가겠습니다. `@theme`와 `@apply`의 의미를 아직 몰라도 그 변환들이 기대는 토대를 이해할 수 있습니다.
 
-컴파일러를 처음 만들 때 가장 쉽게 떠올리는 방법은 필요한 부분을 정규식으로 찾는 것이다. `@theme`의 중괄호 안을 찾아 변수들을 모으고, `@apply` 뒤의 글자를 찾아 클래스 목록으로 나누면 간단해 보인다. 그러나 CSS 문법의 구분 문자는 값 안에도 나타난다. 구분 문자를 발견했다는 사실만으로 새 문법 단위가 시작되었다고 판단할 수 없다.
+## AST는 원문을 보관하는 상자가 아닙니다
 
-실습 테스트의 입력에는 `content: "a;}:b"`가 들어 있다. 여기서 세미콜론은 선언을 끝내지 않고, 닫는 중괄호는 규칙을 끝내지 않으며, 콜론은 속성과 값을 나누지 않는다. 세 문자 모두 문자열 값의 일부다. `width: calc(100% - 2rem)`에서는 괄호가 닫힐 때까지 함수 내용이 이어진다. 같은 문자가 어느 문맥에서 나타났는지를 알아야 한다.
-
-## 먼저 필요한 노드부터 정한다
-
-추상 구문 트리(AST)는 원본 텍스트를 그대로 저장하는 형식이 아니다. 이후 변환에서 필요한 구조를 저장한다. 실습에는 선언, 스타일 규칙, at-rule이라는 세 노드가 있으면 된다. 선언은 속성과 값을 가지며, 스타일 규칙은 선택자와 자식 노드를 가진다. at-rule은 이름과 매개변수, 선택적인 자식 노드를 가진다.
-
-`labs/04-tailwindcss/compiler/ast.ts`의 실제 타입 정의다.
+먼저 **추상 구문 트리(abstract syntax tree, AST)**가 담는 자료부터 봅니다. Tailwind의 AST는 나중에 CSS를 만들고 변환하는 데 필요한 노드들로 이루어져 있습니다. 원문의 공백과 줄바꿈을 모두 보관하는 문서 편집용 구조와는 목적이 다릅니다.
 
 ```ts
-export type Declaration = {
-  kind: 'declaration'
-  property: string
-  value: string
-  important: boolean
+// =======================
+// 예제 2.1: 선택자 규칙과 at-rule의 공통 구조 (packages/tailwindcss/src/ast.ts 16~33행)
+// =======================
+export type StyleRule = {
+  kind: 'rule'
+  selector: string
+  nodes: AstNode[]
+
+  src?: SourceLocation
+  dst?: SourceLocation
 }
 
-export type StyleRule = { kind: 'rule'; selector: string; nodes: AstNode[] }
 export type AtRule = {
   kind: 'at-rule'
   name: string
   params: string
-  nodes: AstNode[] | null
+  nodes: AstNode[]
+
+  src?: SourceLocation
+  dst?: SourceLocation
 }
-export type AstNode = Declaration | StyleRule | AtRule
 ```
 
-`kind`는 판별자(discriminant)다. `kind === 'declaration'`인 분기로 들어가면 속성과 값이 있다는 사실을 타입 검사기도 알 수 있다. 모든 노드에 선택적인 `property`, `selector`, `params`를 넣는 방식보다 불가능한 조합이 줄어든다. 선언인데 자식 노드가 있고 선택자는 없다는 식의 혼란을 피한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L16-L33)
 
-`important`는 값 문자열에서 분리한다. 나중에 `flex!` 같은 후보를 컴파일할 때 하위 선언을 순회하며 이 필드를 바꿀 수 있다. 값 문자열 끝에 `!important`를 붙였다가 또 붙이는 문제가 줄고, 출력기는 이 필드만 보고 표시 여부를 결정한다.
+두 노드 모두 자식 배열인 `nodes`를 가집니다. 스타일 규칙은 `selector`를, at-rule은 `name`과 `params`를 갖습니다. `@media`의 조건 문자열과 `.button:hover`라는 선택자를 하나의 `text` 필드에 몰아넣지 않습니다. 이후 변환은 `kind`를 보고 어떤 필드를 읽을 수 있는지 알 수 있습니다.
 
-at-rule의 `nodes`가 `null`일 때와 빈 배열일 때를 구별한 것도 의도적인 선택이다. `@layer base;`는 본문이 없는 문장이고 `@media print {}`는 비어 있는 블록이다. 작은 파서라도 두 입력을 같은 것으로 지워 버리면 라운드트립(round trip)을 이해하기 어렵다. 실습은 `null`을 세미콜론 형식으로, 배열을 중괄호 형식으로 출력한다.
+선택자의 모든 세부 문법이 여기에서 다시 타입으로 나뉘지는 않습니다. AST의 이 층은 CSS 규칙의 큰 구조를 나타내고, 선택자 내부를 바꾸는 작업이 필요하면 선택자 파서를 따로 사용합니다. 한 트리에 모든 언어의 세부 구조를 처음부터 넣지 않아도 됩니다. 어떤 변환이 어느 깊이까지 이해해야 하는지에 따라 표현의 경계를 정할 수 있습니다.
 
-원본은 이 선택을 그대로 따르지 않는다. [`ast.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L16-L70)의 `AtRule`은 `nodes: AstNode[]`를 가진다. 원본 출력기는 자식이 없는 at-rule을 세미콜론으로 출력한다. 학습용 타입이 원본보다 좁은 부분만 있는 것은 아니다. 이 구분에서는 원본과 다른 표현을 선택했고 그 결과를 테스트로 고정했다.
-
-## 생성 함수를 두면 변환의 의도가 드러난다
-
-노드 생성은 객체 리터럴만으로도 할 수 있다. 하지만 선언과 규칙을 자주 만들기 때문에 `decl`, `rule`, `atRule` 세 함수를 둔다. 생성 함수의 목적은 복잡한 객체 모델을 숨기는 것이 아니라 필요한 필드의 기본값을 한곳에서 정하는 것이다. 선언을 만들 때 중요 표시를 잊어버리거나 at-rule의 이름과 매개변수를 뒤집는 일을 줄인다.
-
-노드를 만드는 함수와 노드를 해석하는 함수는 분리한다. `rule`은 선택자를 받지만 그 선택자가 올바른 CSS인지 검사하지 않는다. `decl`도 모든 CSS 속성의 문법을 검증하지 않는다. 이 장의 AST는 문법 검증기 전체가 아니라 구조를 보존하는 중간 표현이다. 유틸리티 생성 함수가 알고 있는 속성과 값을 만들고, 임의 값은 별도 제한을 거친다.
-
-원본도 [`ast.ts`의 생성 함수들](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L72-L123)을 사용한다. 원본 `rule`은 문자열이 `@`로 시작하면 at-rule 파싱으로 넘기는 편의까지 제공한다. 실습은 스타일 규칙 생성과 at-rule 생성을 이름으로 구별한다. 두 방식 중 어느 쪽이 일반적으로 더 좋다는 결론보다, 호출자가 어떤 문자열을 전달할 수 있는지 계약을 읽는 것이 중요하다.
-
-## 파서는 위치와 상태를 함께 이동시킨다
-
-실습의 `parseCss`는 현재 읽는 위치를 나타내는 `position`을 갖는다. 내부의 `block` 함수는 현재 블록에 속한 노드 배열을 만든다. `{`를 만나면 안쪽 블록을 재귀적으로 읽고, `}`를 만나면 현재 배열을 호출한 쪽으로 돌려준다. 이 구조가 CSS 중첩과 대응한다.
-
-단, 모든 `{`가 재귀 호출의 신호는 아니다. 먼저 문자열과 이스케이프(escape) 상태를 검사한다. 문자열 안에서는 닫는 따옴표를 만날 때까지 문자를 값으로 보존한다. 역슬래시를 만나면 바로 다음 문자도 함께 소비한다. 이 순서를 뒤집으면 `\"`의 따옴표를 문자열 끝으로 잘못 처리한다.
-
-그다음 주석을 처리한다. `/*`를 발견하면 `*/`를 찾고 그 구간을 건너뛴다. 실습은 일반 주석과 라이선스 주석을 모두 버린다. 주석 안의 중괄호는 구조에 영향을 주지 않는다. 주석이 닫히지 않으면 끝까지 읽어 성공한 척하지 않고 오류를 낸다.
-
-그다음 괄호 스택(stack)을 관리한다. `(`를 만나면 `)`, `[`를 만나면 `]`를 스택에 넣는다. 닫는 문자가 가장 최근에 기대한 문자와 다르면 오류다. `([)]`는 여는 괄호와 닫는 괄호 개수만 세면 균형이 맞아 보이지만 올바른 중첩이 아니다. 그래서 깊이 숫자 하나보다 예상되는 닫는 문자를 저장하는 방식이 낫다.
-
-마지막으로 문자열 밖이고 괄호 스택이 비어 있을 때만 `{`, `;`, `}`를 구조 문자로 해석한다. `{`는 앞의 버퍼를 규칙의 머리 부분으로 만들고, `;`는 버퍼를 선언이나 본문 없는 at-rule로 만들며, `}`는 마지막 버퍼를 처리한 뒤 현재 블록을 끝낸다.
-
-이 순서는 파서를 이해할 때 매우 중요하다. 구분 문자 검사가 먼저이고 문자열 검사가 나중이면 이미 잘못 잘라 버린 입력을 복구할 수 없다. 작은 파서에서 상태 분기가 길어지는 이유는 각 문자의 종류가 많기 때문만이 아니라, 같은 문자에 여러 해석이 가능하고 그 해석에 우선순위가 있기 때문이다.
-
-## 세미콜론이 없을 때도 선언은 끝날 수 있다
-
-CSS 작성자는 블록의 마지막 선언 뒤에서 세미콜론을 생략할 수 있다. 실습의 `flush`는 세미콜론을 만났을 때만 호출되지 않는다. 블록이 닫히거나 최상위 입력이 끝났을 때도 남은 버퍼를 처리한다. 따라서 `.card { color: red }`를 읽을 수 있다.
-
-이 동작을 구현할 때 버퍼가 공백뿐인지 검사해야 한다. 빈 블록에서 선언을 하나 만들거나, 마지막 세미콜론 뒤의 줄바꿈을 선언으로 해석하면 안 된다. 공백은 문법 단위 사이의 구분으로만 쓰이고 의미가 없는 위치에서는 제거한다. 반면 문자열 안의 공백은 값의 일부이므로 보존한다.
-
-`statement` 함수는 버퍼가 `@`로 시작하면 at-rule로, 그렇지 않으면 선언으로 읽는다. 선언의 속성과 값을 나눌 때는 최상위 콜론을 기준으로 자른다. 값 안의 함수나 문자열에 있는 콜론은 값에 남긴다. 스타일 선택자에 콜론이 있어도 `{`를 만난 경로에서는 `statement`가 아니라 규칙 노드를 만들기 때문에 가상 클래스와 선언을 혼동하지 않는다.
-
-이 구분으로도 모든 CSS를 처리할 수 있는 것은 아니다. 사용자 정의 속성 값에는 중괄호 블록 자체가 들어갈 수 있다. 실습은 그 경우를 지원하지 않는다. 이름이 `--`로 시작하는 선언을 일반 선언과 거의 같은 방식으로 처리하기 때문이다. 이 한계는 원본을 읽는 좋은 단서가 된다.
-
-## 원본은 사용자 정의 속성을 별도로 읽는다
-
-[`css-parser.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L196-L300)의 사용자 정의 속성 분기는 상당히 길다. 주석은 사용자 정의 속성이 세미콜론과 닫는 중괄호까지 포함할 수 있으므로 균형을 확인해야 한다고 설명한다. 일반 선언 처리에 작은 예외 하나를 넣는 대신 별도의 내부 순회로 종료 위치를 찾는다.
-
-원본의 이 분기가 막는 문제는 잘못된 속성 이름만이 아니다. 값의 일부인 `}`를 바깥 규칙의 끝으로 오인하면 이후 CSS 전체가 다른 트리로 파싱될 수 있다. 하나의 토큰 오류가 뒤쪽 문서 구조를 무너뜨리므로 값 경계가 정확해야 한다.
-
-원본은 바이트 코드를 상수로 정의하고 현재 문자와 다음 문자를 함께 확인한다. 실습에서는 읽기 쉬운 문자 비교를 쓴다. 이 차이만으로 성능을 단정하지 않는다. 중요한 공통점은 상태를 확인한 뒤 위치를 이동시키고, 이미 소비한 구간을 다시 구조 문자로 처리하지 않는다는 것이다.
-
-원본에는 UTF-8 BOM, CRLF, 연속 공백, 문자열 오류 위치 등 실습이 다루지 않는 입력 문제도 있다. [`css-parser.ts`의 시작 부분](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L37-L117)을 읽으면 `from` 옵션에 따라 소스 정보를 만들고, 소스 위치 추적을 위해 입력 길이를 바꾸지 않도록 주의하는 설명이 있다. 공백을 정리하는 변환조차 위치 정보와 연결되면 제약을 가진다.
-
-우리는 오류 메시지에 파일명과 줄 번호를 붙이지 않는다. 따라서 입력을 일부 정규화해도 원본 위치와의 관계를 유지할 책임이 적다. 그러나 이 제한을 이해하지 않고 원본의 공백 처리를 더 간단하게 바꾸면 소스 맵(source map)을 깨뜨릴 수 있다. 기능의 겉모습만 비교해서 복잡한 분기를 불필요하다고 판단해서는 안 된다.
-
-## 원본 AST에는 출력되지 않는 노드도 있다
-
-원본의 `AstNode`에는 선언, 규칙, at-rule 외에 `comment`, `context`, `at-root`가 있다. [`ast.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L44-L70)의 타입 선언에서 이를 확인할 수 있다. 이 노드들은 CSS 텍스트의 문법 종류만 표현하는 것이 아니다. 컴파일러 내부에서 변환에 필요한 정보를 운반한다.
-
-`context`에는 참조 모드나 기준 경로처럼 하위 노드를 해석할 때 필요한 정보가 들어갈 수 있다. 원본 `cssContext`는 순회 경로에서 이런 정보를 모은다. `at-root`는 안쪽에 만들어졌지만 출력할 때 바깥으로 옮겨야 하는 노드를 표현하는 데 쓰인다. 이런 중간 노드를 추가하면 생성 함수가 곧바로 최종 위치까지 결정하지 않아도 된다.
-
-이 구조를 학습용 AST에 전부 복사하지는 않는다. 실습은 import, 참조 모드, 키프레임 끌어올리기를 하지 않는다. 사용하지 않는 노드 종류까지 추가하면 독자는 왜 필요한지 증명할 수 없는 추상화를 먼저 배워야 한다. 대신 원본에 별도의 최적화 단계가 있다는 사실을 알아두고, 출력 직전의 트리가 처음 파싱한 트리와 꼭 같은 노드 집합일 필요는 없다고 이해한다.
-
-## 순회기는 변환 계약을 갖는다
-
-트리가 준비되면 모든 변환마다 재귀 함수를 새로 만들 필요는 없다. 순회기는 각 노드에 방문자(visitor)를 호출하고 자식으로 내려간다. 실습 방문자는 아무것도 반환하지 않거나 `skip`, `stop`, 노드 배열을 반환한다.
-
-`skip`은 현재 노드의 자식을 방문하지 않는다는 뜻이다. `stop`은 전체 순회를 즉시 끝낸다는 뜻이다. 노드 배열은 현재 노드를 그 배열로 교체한다는 뜻이다. 빈 배열을 반환하면 현재 노드를 제거한다. `@theme`를 변수 규칙으로 바꾸거나 `@utility` 등록이 끝난 뒤 지시문을 제거할 때 같은 계약을 사용할 수 있다.
-
-`labs/04-tailwindcss/compiler/walk.ts`의 교체 분기다.
+선언은 또 다른 모양입니다.
 
 ```ts
-    if (Array.isArray(result)) {
-      nodes.splice(index, 1, ...result)
-      index += result.length - 1
-      continue
+// =======================
+// 예제 2.2: 값과 중요 표시를 나누어 보관하는 선언 (packages/tailwindcss/src/ast.ts 35~43행)
+// =======================
+export type Declaration = {
+  kind: 'declaration'
+  property: string
+  value: string | undefined
+  important: boolean
+
+  src?: SourceLocation
+  dst?: SourceLocation
+}
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L35-L43)
+
+`important`가 값 문자열과 떨어져 있습니다. 나중에 `flex!`를 만들 때 모든 값을 다시 파싱하거나 끝에 문자열을 붙이지 않고 이 필드를 바꿀 수 있습니다. 이미 중요 표시가 있는 선언에 다시 `!important`를 덧붙이는 문제도 구조적으로 줄어듭니다. 자주 수정하는 정보를 별도 필드로 꺼내는 것이 중간 표현의 역할입니다.
+
+`value`는 `undefined`일 수도 있습니다. 이것을 CSS의 빈 값과 혼동하면 안 됩니다. 뒤에서 읽을 정렬 코드는 값이 `undefined`인 선언을 세지 않지만 빈 문자열은 유효한 선언으로 셉니다. 타입에 두 상태가 따로 있다는 것은 이후 단계가 그 차이를 사용할 수 있다는 뜻입니다. 단순한 출력 예시만 보고 두 값을 같은 것으로 정리해 버리면 컴파일러의 내부 계약을 잃습니다.
+
+`src`와 `dst`는 각각 원본과 출력의 위치를 연결할 수 있게 합니다. 파싱할 때는 원본 범위를 알고, 출력할 때는 새로 생긴 텍스트의 범위를 압니다. 노드가 복제되거나 다른 위치로 옮겨져도 의미와 위치를 함께 전달할 수 있도록 노드 자체에 두 정보를 둘 자리가 있습니다. 위치를 별도 문자열 인덱스 목록으로만 관리했다면 트리 변환과 동기화하기 훨씬 어려웠을 것입니다.
+
+## CSS에 없는 노드도 필요한 이유
+
+AST에 있는 모든 종류가 CSS 문법의 한 항목인 것은 아닙니다. 원본에는 `context`와 `at-root`라는 내부 노드가 있습니다.
+
+```ts
+// =======================
+// 예제 2.3: 변환 중의 문맥과 출력 위치를 나타내는 노드 (packages/tailwindcss/src/ast.ts 53~71행)
+// =======================
+export type Context = {
+  kind: 'context'
+  context: Record<string, string | boolean>
+  nodes: AstNode[]
+
+  src?: undefined
+  dst?: undefined
+}
+
+export type AtRoot = {
+  kind: 'at-root'
+  nodes: AstNode[]
+
+  src?: undefined
+  dst?: undefined
+}
+
+export type Rule = StyleRule | AtRule
+export type AstNode = StyleRule | AtRule | Declaration | Comment | Context | AtRoot
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L53-L71)
+
+`context`는 자식에게 전달할 정보를 담습니다. import된 파일의 기준 경로나 참조 모드처럼 하위 노드를 해석하는 데 필요한 정보입니다. 이 정보는 최종 CSS 선택자나 속성이 아니므로 문자열로 그대로 출력하면 안 됩니다. 그럼에도 변환 도중에는 부모와 자식의 관계를 따라 전달되어야 하니 트리 안에 들어 있습니다.
+
+`at-root`는 현재 위치에서 만들어졌지만 최종적으로 바깥으로 옮겨야 하는 노드를 표현합니다. 유틸리티를 생성하는 함수가 `@property`나 키프레임 같은 부가 규칙을 만들 때, 그 함수가 전체 스타일시트의 출력 위치까지 직접 수정할 필요를 줄여 줍니다. 먼저 필요한 노드를 만들고, 정리 단계가 알맞은 위치로 옮기는 방식입니다.
+
+이런 노드가 있다고 해서 AST가 복잡하기만 한 것은 아닙니다. 오히려 각 생성 함수가 전역 출력 배열을 찾아다니며 삽입하는 일을 피할 수 있습니다. 생성은 필요한 규칙을 표현하고, 정리는 그 규칙을 배치합니다. 임시 노드가 하나 늘어나는 대신 여러 변환 함수에 흩어질 위치 조작이 줄어듭니다.
+
+두 타입의 `src`와 `dst`가 `undefined`라는 점도 이 역할과 맞습니다. 이 노드 자체에 해당하는 CSS 문법이 없으므로 직접 대응하는 원본 구간을 꾸며낼 필요가 없습니다. 실제 선언과 규칙의 위치는 자식들이 갖습니다. 자료를 더 많이 저장하는 것이 항상 더 정확한 것은 아니며, 존재하지 않는 위치를 타입에서 제외하는 것도 정확성을 지키는 방법입니다.
+
+저는 이 부분을 읽고 AST를 '파싱한 결과'라는 한 시점의 산물로만 보지 않게 되었습니다. 컴파일 과정에서는 새로운 노드가 생기고, 문맥이 붙고, 출력할 필요가 없는 정보가 사라집니다. 처음 파싱한 트리와 출력 직전의 트리가 같은 노드 종류를 모두 포함해야 할 이유는 없습니다. 그 사이의 결정을 표현할 수 있어야 중간 표현이라고 할 수 있습니다.
+
+## 첫 줄부터 위치 정보의 제약이 있습니다
+
+이제 `css-parser.ts`의 `parse`로 들어가겠습니다. 함수의 시작에는 예상보다 먼저 위치 정보에 관한 주석이 나옵니다.
+
+```ts
+// =======================
+// 예제 2.4: 입력 길이를 지키는 정규화와 파서 상태 (packages/tailwindcss/src/css-parser.ts 63~86행)
+// =======================
+
+export function parse(input: string, opts?: ParseOptions) {
+  let source: Source | null = opts?.from ? { file: opts.from, code: input } : null
+
+  // Note: it is important that any transformations of the input string
+  // *before* processing do NOT change the length of the string. This
+  // would invalidate the mechanism used to track source locations.
+  if (input[0] === '\uFEFF') input = ' ' + input.slice(1)
+
+  let ast: AstNode[] = []
+  let licenseComments: Comment[] = []
+
+  let stack: (Rule | null)[] = []
+
+  let parent = null as Rule | null
+  let node = null as AstNode | null
+
+  let buffer = ''
+  let closingBracketStack = ''
+
+  // The start of the first non-whitespace character in the buffer
+  let bufferStart = 0
+
+  let peekChar
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L63-L86)
+
+입력 맨 앞에 BOM이 있으면 삭제하지 않고 공백으로 바꿉니다. 눈으로는 제거와 비슷해 보여도 문자열 길이를 유지한다는 차이가 있습니다. 이 뒤에서 기록하는 위치는 원래 입력의 인덱스와 맞아야 합니다. 한 글자를 지우면 이후 모든 위치가 한 칸씩 어긋납니다. 의미를 바꾸지 않는 전처리라도 위치 추적이 있으면 지켜야 할 계약이 생깁니다.
+
+그 아래에는 두 종류의 스택이 있습니다. `stack`은 부모 규칙을 기억하고, `closingBracketStack`은 지금 기다리는 닫는 괄호를 기억합니다. 중첩 규칙의 부모로 돌아가는 일과 값 안의 괄호 균형을 맞추는 일은 다른 문제이므로 같은 스택에 섞지 않습니다. 중첩이라는 말 하나로 둘을 묶기보다 스택의 원소가 무엇인지 확인하면 역할이 분명해집니다.
+
+`buffer`는 아직 노드로 확정하지 않은 텍스트입니다. 같은 텍스트라도 뒤에 `{`가 나오면 선택자나 at-rule의 머리가 될 수 있고, 선언을 끝내는 문자가 나오면 속성과 값으로 읽힐 수 있습니다. 앞부분만 보고 너무 일찍 종류를 정하지 않고 경계 문자가 나타날 때까지 보관합니다. 파서의 상태는 이미 읽은 것과 아직 결정하지 않은 것의 경계를 나타냅니다.
+
+`bufferStart`는 버퍼에서 첫 의미 있는 문자의 원본 위치를 기억합니다. 버퍼의 문자열 길이만으로 원본 위치를 복원할 수 없는 이유는 파서가 중간 공백을 줄이기도 하기 때문입니다. 출력에 필요한 텍스트를 다듬는 일과 오류를 원본에 연결하는 일을 동시에 하려면, 가공된 버퍼와 원본 인덱스를 따로 추적해야 합니다.
+
+## 이스케이프를 먼저 소비해야 합니다
+
+문자 처리는 원래 입력을 왼쪽에서 오른쪽으로 순회합니다. 원본은 역슬래시를 만나면 다음 문자까지 함께 소비합니다. `.hover\:flex`에서 콜론이 선택자의 일부로 남아야 하는 경우를 생각하면 왜 필요한지 알 수 있습니다. 역슬래시를 버린 뒤 다음 반복에서 콜론을 새 구분자로 판단하면 이미 의미가 달라집니다.
+
+문자열의 시작도 별도 분기에서 처리합니다.
+
+```ts
+// =======================
+// 예제 2.5: 문자열 내부는 종료 따옴표까지 한 번에 소비 (packages/tailwindcss/src/css-parser.ts 164~171행)
+// =======================
+    // Start of a string.
+    else if (currentChar === SINGLE_QUOTE || currentChar === DOUBLE_QUOTE) {
+      let end = parseString(input, i, currentChar, source)
+
+      // Adjust `buffer` to include the string.
+      buffer += input.slice(i, end + 1)
+      i = end
     }
 ```
 
-이 몇 줄에는 중요한 정책이 숨어 있다. 교체한 노드는 다시 방문하지 않는다. 다음 반복문 증분까지 고려해서 인덱스를 조정하고 삽입한 구간을 건너뛴다. `@theme`를 `:root`로 바꿨는데 같은 방문자가 새 규칙을 다시 처리한다면 원하지 않는 두 번째 변환이 일어날 수 있다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L164-L171)
 
-반대로 교체 결과를 다시 방문해야 하는 변환도 있다. 예를 들어 새 노드 안에 같은 종류의 지시문이 남아 있을 수 있다. 원본 순회기는 이 두 정책을 구분한다. [`walk.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/walk.ts#L1-L30)의 `Replace`와 `ReplaceSkip`이 그 예다.
+`parseString`이 찾은 끝까지 원래 문자열을 잘라 버퍼에 넣고, 바깥 반복문의 위치를 그 끝으로 옮깁니다. 이 사이에 세미콜론이나 중괄호가 있어도 바깥 구조 분기가 다시 검사하지 않습니다. '문자열 안에서는 구분자를 무시한다'는 규칙이 단순한 설명이 아니라 실제 커서 이동으로 구현되어 있습니다.
 
-실습은 `ReplaceSkip`에 가까운 계약 하나만 둔다. 중첩 `@apply` 처리는 이 순회기에 재방문을 맡기지 않고 `expandApply`의 재귀 구조에서 해결한다. 순회기를 작은 상태로 유지하는 대신 호출하는 변환 함수가 어떤 결과를 돌려주는지 명확히 한다.
+이 방식에서 중요한 것은 검사의 순서입니다. 먼저 세미콜론을 찾아 선언을 끝낸 다음 문자열 여부를 확인해서는 늦습니다. 잘못 잘라 낸 내용을 뒤에서 합치는 복구 코드가 필요해집니다. 원본은 더 강한 문맥인 문자열과 이스케이프를 앞에서 소비해, 바깥 규칙이 그 문자들을 보지 않도록 만듭니다. 조건문 순서 자체가 문법의 우선순위를 표현합니다.
 
-## 원본 순회기가 재귀 함수 하나로 끝나지 않는 이유
+주석도 비슷하게 처리하지만 결과는 다릅니다. 일반 주석은 노드로 남기지 않고, `/*! ... */` 형태의 주석은 `licenseComments`에 모읍니다. 값 안에 주석이 끼어 있을 때 그 내용을 CSS 값으로 포함하지 않으면서, 라이선스 표시는 별도로 보존하려는 구분입니다. 입력 텍스트의 모든 부분이 최종 트리에서 같은 대우를 받지는 않습니다.
 
-[`walk.ts`의 구현](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/walk.ts#L45-L176)은 진입과 종료 훅을 구별하고 명시적인 스택 프레임을 사용한다. 현재 노드 배열, 배열 안의 위치, 부모 노드를 프레임에 담는다. 실습은 JavaScript 호출 스택을 사용하지만 원본은 순회 상태를 자료구조로 드러낸다.
+그렇다면 파싱한 뒤 다시 출력하면 원래 CSS가 글자 단위로 같아야 할까요? 이 코드가 약속하는 것은 그런 편집기식 왕복이 아닙니다. 연속 공백은 줄어들 수 있고, 라이선스 주석은 위로 모일 수 있으며, 출력기는 일정한 들여쓰기를 사용합니다. 검증에서도 원문의 바이트가 같은지와 의미 있는 선언이 보존되는지를 구별해야 합니다. 무엇을 보존하도록 만든 파서인지를 먼저 읽어야 올바른 테스트를 쓸 수 있습니다.
 
-진입 훅은 자식을 방문하기 전에 호출되고 종료 훅은 자식 처리가 끝난 뒤 호출된다. 부모를 먼저 변환해야 하는 작업과 자식 정보를 모아서 부모를 변환해야 하는 작업을 둘 다 표현할 수 있다. `path()`로 조상 경로를 얻는 기능은 중첩 제한 검사나 문맥 수집에 쓰인다.
+## 사용자 정의 속성은 왜 별도 길로 갈까요
 
-원본 구현에서 교체와 중단을 함께 표현하는 액션이 여러 개 있다고 해서 이를 단순한 API 과잉이라고 판단해서는 안 된다. 현재 노드를 바꾸고 새 노드를 방문할지, 형제로 넘어갈지, 전체를 멈출지가 각각 독립적인 결정이다. 실습에서 한 정책만 선택했기 때문에 코드가 짧아진 것이지 원본의 다른 정책이 불필요해서가 아니다.
+파서에서 가장 길게 눈에 들어오는 분기 중 하나가 사용자 정의 속성입니다. `--`로 시작하는 이름을 만나면 별도의 내부 순회로 들어갑니다. 일반 선언 처리에 예외 몇 줄을 덧붙이는 대신, 값의 끝을 찾는 과정을 따로 갖고 있습니다.
 
-[`walk.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/walk.test.ts#L141-L229)의 교체 및 중단 사례를 읽으면 이 차이를 확인할 수 있다. 순회기 테스트의 핵심은 최종 트리만이 아니다. 어떤 노드를 어떤 순서로 방문했는지도 계약이다. 최종 결과가 우연히 같아도 삽입 노드를 두 번 방문하면 다른 변환에서 실패할 수 있다.
+```ts
+// =======================
+// 예제 2.6: 사용자 정의 속성의 끝을 따로 찾기 (packages/tailwindcss/src/css-parser.ts 198~222행)
+// =======================
+    // Start of a custom property.
+    //
+    // Custom properties are very permissive and can contain almost any
+    // character, even `;` and `}`. Therefore we have to make sure that we are
+    // at the correct "end" of the custom property by making sure everything is
+    // balanced.
+    else if (currentChar === DASH && input.charCodeAt(i + 1) === DASH && buffer.length === 0) {
+      let closingBracketStack = ''
 
-## 출력기는 문법 의미를 다시 추측하지 않는다
+      let start = i
+      let colonIdx = -1
 
-`toCss`는 노드의 `kind`에 따라 문자열을 출력한다. 선언은 속성과 값, 중요 표시를 쓰고 세미콜론을 붙인다. 스타일 규칙은 선택자와 중괄호를 출력하고 자식을 한 단계 더 들여쓴다. at-rule은 본문이 없으면 세미콜론으로, 본문이 있으면 블록으로 출력한다.
+      for (let j = i + 2; j < input.length; j++) {
+        peekChar = input.charCodeAt(j)
 
-출력기에서 후보를 다시 파싱하거나 테마를 다시 조회하지 않는다. 이미 결정된 트리를 출력하는 함수여야 한다. 출력 도중 환경에 따라 값이 달라지면 트리 테스트와 문자열 테스트가 서로 다른 프로그램을 검사하게 된다. 변환 단계에서 의미를 확정하고 출력 단계는 결정적인 직렬화를 맡는다.
+        // Current character is a `\` therefore the next character is escaped.
+        if (peekChar === BACKSLASH) {
+          j += 1
+        }
 
-원본의 [`toCss`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L1331-L1455)도 노드 종류별로 출력한다. 다만 소스 위치 추적을 켰을 때는 생성 위치를 누적하고 `dst` 정보를 기록한다. 동일한 CSS 문자열을 얻는 것 외에 원본과 출력 사이의 위치 대응을 만드는 책임이 추가된다.
+        // Start of a string.
+        else if (peekChar === SINGLE_QUOTE || peekChar === DOUBLE_QUOTE) {
+          j = parseString(input, j, peekChar, source)
+        }
 
-원본의 `optimizeAst`는 그보다 앞에 있다. 출력될 필요가 없는 노드와 내부 문맥을 정리하고 출력용 구조를 만든다. 실습에는 이 최적화기가 없으므로 중첩 규칙과 테마 변수를 그대로 출력한다. 따라서 공백만 지우면 원본과 문자열이 같아질 것이라고 기대하면 안 된다.
+```
 
-## 복사와 변형의 경계
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L198-L222)
 
-컴파일된 유틸리티를 여러 곳에서 재사용할 때 같은 노드 객체를 공유하면 문제가 생긴다. 한쪽에서 중요 표시를 붙이거나 변형으로 감쌌을 때 다른 사용처까지 바뀔 수 있다. 실습의 `cloneNodes`는 자식 배열까지 재귀적으로 복사한다. 선언은 필드만 복사하면 되고 규칙은 하위 노드도 복사해야 한다.
+주석은 이유를 직접 설명합니다. 사용자 정의 속성의 값은 매우 넓은 형태를 허용하며 세미콜론과 닫는 중괄호도 균형 잡힌 구간 안에 들어갈 수 있습니다. 따라서 바깥 규칙이 쓰는 종료 문자와 값 내부 문자를 구별해야 합니다. `--payload: { a: b; c: d };` 같은 값을 하나의 선언으로 보관해야 한다고 생각하면 별도 경로가 자연스럽습니다.
 
-얕은 배열 복사만으로는 충분하지 않다. `[...nodes]`는 배열을 새로 만들지만 안의 선언 객체는 그대로다. `node.important = true`를 수행하면 원본 캐시에도 반영될 수 있다. 이 차이는 8장과 9장에서 캐시와 `@apply`를 결합할 때 다시 중요해진다.
+여기에서도 문자열과 이스케이프를 먼저 처리합니다. 괄호 종류만 세는 것으로는 문자열 안의 `}`가 균형을 깨는 것처럼 보일 수 있습니다. 값 내부의 문맥을 먼저 소비하고 그 밖에서만 괄호를 스택에 반영합니다. 동일한 원리가 다른 구문 안에서 다시 쓰이지만, 이 분기는 사용자 정의 속성의 종료 조건을 따로 갖습니다.
 
-원본에도 [`cloneAstNode`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L132-L188)가 있다. 타입마다 어떤 필드를 복사해야 하는지 명시적으로 나열한다. 범용 JSON 직렬화로 복사하지 않는 이유를 자료형에서 생각해 볼 수 있다. 소스 위치와 내부 문맥 같은 필드의 의미를 유지하면서 필요한 부분을 복사해야 하기 때문이다.
+콜론을 처음 만났을 때 속성과 값의 경계 위치를 기록합니다. 그 뒤의 콜론들은 값의 일부일 수 있습니다. 이미 확인한 경계를 계속 갱신하지 않기 위해 `colonIdx === -1` 조건을 둡니다. 파서에서 '처음'이라는 정보가 중요한 경우에는 이렇게 상태로 남겨야 합니다. 문자열 전체의 마지막 콜론으로 나누면 값 안의 구조가 속성 이름 쪽으로 넘어가 버립니다.
 
-## 무엇을 테스트해야 하는가
+```ts
+// =======================
+// 예제 2.7: 최상위 세미콜론과 값 안의 괄호 구분 (packages/tailwindcss/src/css-parser.ts 240~259행)
+// =======================
+        // End of the "property" of the property-value pair.
+        else if (colonIdx === -1 && peekChar === COLON) {
+          colonIdx = buffer.length + j - start
+        }
 
-첫 테스트는 파싱한 AST를 출력한 뒤 다시 파싱해서 같은 AST가 되는지 확인한다. 원본 텍스트와 완전히 같은 문자열이 되는지는 요구하지 않는다. 주석을 버리고 들여쓰기를 정리하므로 텍스트는 바뀐다. 대신 구조와 선언 값이 유지되는지 확인한다.
+        // End of the custom property.
+        else if (peekChar === SEMICOLON && closingBracketStack.length === 0) {
+          buffer += input.slice(start, j)
+          i = j
+          break
+        }
 
-두 번째 테스트는 위험한 구분 문자를 포함한다. 문자열 안의 세미콜론, 중괄호, 콜론을 넣고 그 값이 그대로 남는지 검사한다. 파서가 쉬운 입력만 처리한다면 정규식 분할과의 차이를 증명할 수 없다.
+        // Start of a block.
+        else if (peekChar === OPEN_PAREN) {
+          closingBracketStack += ')'
+        } else if (peekChar === OPEN_BRACKET) {
+          closingBracketStack += ']'
+        } else if (peekChar === OPEN_CURLY) {
+          closingBracketStack += '}'
+        }
+```
 
-세 번째 테스트는 잘못된 입력에서 멈추는지 확인한다. 닫히지 않은 블록, 문자열, 주석, 괄호를 넣는다. 잘못된 입력을 조용히 일부만 처리하는 파서는 뒤에서 엉뚱한 오류를 만든다. 실패를 입력 경계에서 드러내면 이후 변환은 구조가 만들어졌다는 가정 아래 작동할 수 있다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L240-L259)
 
-네 번째 테스트는 순회 중 교체와 중단이다. 새로 넣은 노드를 재방문하지 않는지, 안쪽 노드에서 `stop`을 반환하면 바깥 형제도 방문하지 않는지 확인한다. 작은 순회기의 정책을 명시하지 않으면 나중에 기능을 추가하면서 반복문의 인덱스를 임의로 바꾸기 쉽다.
+세미콜론은 스택이 비었을 때만 값을 끝냅니다. `(`, `[`, `{`를 만나면 해당 닫는 문자를 스택에 쌓습니다. 깊이 숫자만 늘리는 것과 달리 어떤 문자를 기다리는지도 기억합니다. 따라서 '몇 겹 안쪽인가'뿐 아니라 '지금 닫아야 하는 것은 무엇인가'까지 나타낼 수 있습니다.
 
-원본의 [`css-parser.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.test.ts#L157-L304)에는 문자열, 이스케이프, 중요 표시, 사용자 정의 속성의 세미콜론 생략 사례가 있다. 실습은 그중 자신의 문법 범위에 해당하는 사례를 골라 검사한다. 원본의 전체 테스트를 복사하지 않는 대신 어느 입력 범위를 보장하는지 좁고 명확하게 둔다.
+종료 문자가 아닌 닫는 괄호는 스택의 마지막과 맞을 때 한 단계 빠집니다. 여기서 이 분기를 일반적인 CSS 유효성 검사 전체로 확대해서 설명해서는 안 됩니다. 원본이 하고 있는 일은 사용자 정의 속성의 경계를 잃지 않으면서 내용을 보관하는 것입니다. 모든 CSS 값의 의미를 판정하는 것은 이 작은 스택의 책임이 아닙니다.
 
-## 원본과의 차이
+값의 경계를 잘못 읽으면 그 선언 하나만 틀리는 것이 아닙니다. 내부의 `}`를 바깥 규칙의 끝으로 착각하면 뒤에 오는 선언이 최상위로 밀려나고, 다음 규칙도 잘못된 부모에 붙을 수 있습니다. 그래서 경계 처리는 사소한 파서 세부 사항이 아니라 이후 변환 전체가 기대는 전제입니다. 한 줄의 입력 오류가 긴 문서 뒤쪽까지 번지는 것을 막습니다.
 
-- 노드 종류는 세 가지다. 주석 보존, 문맥 노드, 루트 이동 노드는 없다.
-- 사용자 정의 속성 값 안의 중괄호 블록을 지원하지 않는다.
-- CSS의 모든 토큰 문법과 오류 복구를 구현하지 않는다. 잘못된 구조는 예외로 끝낸다.
-- 순회는 재귀적이며 진입 방문자만 제공한다. 교체한 노드를 재방문하지 않는다.
-- 원본과 달리 빈 at-rule 블록과 본문 없는 at-rule을 자료구조에서 구별한다.
-- 소스 맵, 라이선스 주석 끌어올리기, 출력 최적화는 구현하지 않는다.
+## 마지막 선언에는 세미콜론이 없을 수 있습니다
 
-## 정리와 연습 문제
+사용자 정의 속성에서도 마지막 세미콜론은 생략할 수 있습니다. 원본은 스택이 비어 있는 상태에서 바깥 닫는 중괄호를 만나면, 그 직전까지를 값으로 잡습니다.
 
-문자열 변환을 트리 변환으로 바꾸면 이후의 질문이 작아진다. `@apply`는 임의의 텍스트 구간이 아니라 특정 이름의 at-rule이고, 중요 표시는 선언의 필드이며, 변형은 선언을 감싸는 규칙이다. 파서는 이 구조를 한 번 정확히 만들고 다른 단계가 원본 텍스트의 문맥을 반복해서 추측하지 않게 한다.
+```ts
+// =======================
+// 예제 2.8: 세미콜론 없이 끝나는 값과 닫는 괄호의 처리 (packages/tailwindcss/src/css-parser.ts 261~294행)
+// =======================
+        // End of the custom property if didn't use a `;` to end the custom
+        // property.
+        //
+        // E.g.:
+        //
+        // ```css
+        // .foo {
+        //   --custom: value
+        //                  ^
+        // }
+        // ```
+        else if (
+          (peekChar === CLOSE_CURLY || input.length - 1 === j) &&
+          closingBracketStack.length === 0
+        ) {
+          i = j - 1
+          buffer += input.slice(start, j)
+          break
+        }
 
-1. `walk`에 교체한 노드를 다시 방문하는 별도 액션을 추가한다. 해답 방향은 현재 인덱스를 유지하는 분기와 삽입한 구간을 건너뛰는 분기를 분리하고, 무한 교체가 가능한 방문자도 생각하는 것이다.
-2. 주석 노드를 추가하되 라이선스 주석만 보존한다. 해답 방향은 파싱 시 보존 정책과 출력 순서를 구별하고 일반 주석이 값의 경계를 바꾸지 않는지 테스트하는 것이다.
-3. 사용자 정의 속성 값 안에 중괄호가 있는 입력을 지원한다. 해답 방향은 원본의 전용 분기를 읽고 괄호 개수뿐 아니라 중첩 종류를 추적하는 것이다.
-4. 얕은 복사로 `cloneNodes`를 바꿨을 때 실패하는 테스트를 만든다. 해답 방향은 같은 유틸리티를 중요한 사용처와 일반 사용처에서 동시에 출력하는 상황이다.
+        // End of a block.
+        else if (
+          peekChar === CLOSE_PAREN ||
+          peekChar === CLOSE_BRACKET ||
+          peekChar === CLOSE_CURLY
+        ) {
+          if (
+            closingBracketStack.length > 0 &&
+            input[j] === closingBracketStack[closingBracketStack.length - 1]
+          ) {
+            closingBracketStack = closingBracketStack.slice(0, -1)
+          }
+        }
+      }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L261-L294)
+
+`i = j - 1`이라는 대입이 눈에 띕니다. 내부 순회는 값의 종료를 알아냈지만 바깥 규칙의 닫는 중괄호까지 자기 것으로 소비하면 안 됩니다. 다음 바깥 반복에서 그 문자를 다시 처리할 수 있도록 위치를 되돌립니다. 한 문자를 발견한 단계와 그 문자를 최종적으로 소유하는 단계가 다를 수 있다는 뜻입니다.
+
+이런 코드를 읽을 때는 인덱스의 마지막 값만 보지 말고, 바로 다음 반복에서 어떤 문자가 처리되는지 손으로 써 보는 편이 좋습니다. 값은 닫는 중괄호 앞에서 끝나고, 바깥 파서는 그 중괄호로 부모 규칙을 마무리합니다. 이 순서가 맞아야 같은 문자를 두 번 값에 넣거나 아예 처리하지 않는 일이 없습니다.
+
+값이 완성되면 `parseDeclaration`으로 선언을 만듭니다. 만들 수 없다면 `CssSyntaxError`를 던지고, 위치 추적을 켰다면 원본 범위를 붙입니다. 선언이 만들어진 뒤에는 현재 부모가 있으면 그 자식으로, 없으면 최상위 AST로 넣습니다. 문법을 인식하는 일과 트리에 붙이는 일을 별도의 작은 단계로 읽을 수 있습니다.
+
+일반 선언도 블록이 닫힐 때 버퍼가 남았는지 확인합니다. 마지막 세미콜론을 입력 작성자에게 강제로 요구하지 않고, 종료 시점에 미완성 버퍼를 해석합니다. '구분자를 만났을 때만 결과를 만든다'는 단순한 구현은 입력 끝이나 블록 끝에 남은 마지막 항목을 놓치기 쉽습니다. 파서를 읽을 때 끝 처리 분기를 따로 찾는 습관이 필요한 이유입니다.
+
+## 중첩 규칙은 부모를 바꾸는 일입니다
+
+일반 규칙의 여는 중괄호를 만나면 원본은 머리 문자열로 노드를 만든 뒤, 현재 부모를 스택에 넣고 새 노드를 부모로 삼습니다. 이 흐름은 CSS 중첩과 그대로 대응합니다.
+
+```ts
+// =======================
+// 예제 2.9: 규칙을 열 때 부모를 보관하고 새 노드로 내려가기 (packages/tailwindcss/src/css-parser.ts 379~409행)
+// =======================
+        parent.nodes.push(declaration)
+      } else {
+        ast.push(declaration)
+      }
+
+      buffer = ''
+    }
+
+    // Start of a block.
+    else if (
+      currentChar === OPEN_CURLY &&
+      closingBracketStack[closingBracketStack.length - 1] !== ')'
+    ) {
+      closingBracketStack += '}'
+
+      // At this point `buffer` should resemble a selector or an at-rule.
+      node = rule(buffer.trim())
+
+      // Track the source location for source maps
+      if (source) {
+        node.src = [source, bufferStart, i]
+        node.dst = [source, bufferStart, i]
+      }
+
+      // Attach the rule to the parent in case it's nested.
+      if (parent) {
+        parent.nodes.push(node)
+      }
+
+      // Push the parent node to the stack, so that we can go back once the
+      // nested nodes are done.
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/css-parser.ts#L379-L409)
+
+버퍼의 내용이 선택자인지 at-rule인지는 `rule(buffer.trim())`이 구분합니다. `rule`은 첫 문자가 `@`이면 at-rule 파싱으로 넘기고, 아니면 스타일 규칙을 만듭니다. 중괄호를 여는 쪽은 두 종류 모두 자식을 갖는 규칙이라는 공통 계약만 이용합니다. 부모 스택 처리에 두 노드의 구체적인 문법을 중복해서 넣을 필요가 없습니다.
+
+현재 부모가 있으면 먼저 그 부모의 자식으로 새 노드를 붙입니다. 그리고 부모를 스택에 저장한 뒤 새 노드로 내려갑니다. 닫는 중괄호를 만나면 저장된 부모로 돌아올 수 있습니다. 재귀 함수를 직접 호출하는 대신 지역 변수와 스택으로 순회 위치를 표현한 구조입니다. 어떤 형태든 핵심은 현재 부모와 복귀할 부모를 혼동하지 않는 것입니다.
+
+값의 괄호 스택과 부모 스택이 분리되어 있다는 점이 여기서 다시 중요해집니다. 함수 값의 `(`를 만났다고 새 CSS 규칙의 부모를 바꾸어서는 안 됩니다. 반대로 스타일 규칙을 열었는데 값의 깊이만 늘리고 부모를 그대로 두면 자식 선언이 잘못 붙습니다. 같은 중첩 구조라도 서로 다른 언어 단위이므로 상태를 나눈 것입니다.
+
+실습의 `02-css-parser-ast/reading-css.test.ts`는 실제 `compile`에 문자열 구분자가 들어 있는 선언과 중첩 규칙을 함께 전달합니다. Tailwind 기능이 있는 경로를 지나도록 유틸리티 삽입 지점을 함께 두어, 단순히 원문을 그대로 돌려받은 것을 파서 검증으로 착각하지 않게 합니다. 결과에서는 문자열 내용과 중첩 선택자가 살아 있는지 확인합니다.
+
+미니 컴파일러의 `CSS AST` 테스트는 같은 문자열을 한 번 파싱하고 출력한 뒤 다시 파싱하는 짧은 손 추적을 제공합니다. 이 테스트에서는 트리의 구조가 유지되는지 볼 수 있습니다. 다만 실제 Tailwind의 내부 노드를 대신하는 증거는 아니므로, 원본의 사용자 정의 속성이나 위치 추적을 설명할 때는 방금 읽은 분기와 실제 패키지 검증을 기준으로 삼습니다.
+
+## 트리를 고칠 때는 다음 방문 위치까지 계약입니다
+
+AST를 만들었다면 `@theme`를 변수 규칙으로 바꾸거나 `@apply`를 선언으로 펼칠 수 있습니다. 하지만 변환마다 재귀와 배열 인덱스를 새로 관리하면, 노드 교체 뒤의 순회 규칙이 조금씩 달라지기 쉽습니다. Tailwind는 `walk.ts`에 방문과 교체의 계약을 모읍니다.
+
+```ts
+// =======================
+// 예제 2.10: 순회가 지원하는 계속, 건너뛰기, 교체 (packages/tailwindcss/src/walk.ts 1~20행)
+// =======================
+const enum WalkKind {
+  Continue,
+  Skip,
+  Stop,
+  Replace,
+  ReplaceSkip,
+  ReplaceStop,
+}
+
+export const WalkAction = {
+  Continue: { kind: WalkKind.Continue } as const,
+  Skip: { kind: WalkKind.Skip } as const,
+  Stop: { kind: WalkKind.Stop } as const,
+  Replace: <T>(nodes: T | T[]) =>
+    ({ kind: WalkKind.Replace, nodes: Array.isArray(nodes) ? nodes : [nodes] }) as const,
+  ReplaceSkip: <T>(nodes: T | T[]) =>
+    ({ kind: WalkKind.ReplaceSkip, nodes: Array.isArray(nodes) ? nodes : [nodes] }) as const,
+  ReplaceStop: <T>(nodes: T | T[]) =>
+    ({ kind: WalkKind.ReplaceStop, nodes: Array.isArray(nodes) ? nodes : [nodes] }) as const,
+} as const
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/walk.ts#L1-L20)
+
+`Replace`, `ReplaceSkip`, `ReplaceStop`은 모두 노드를 교체하지만 다음 행동이 다릅니다. 이 구분이 없어도 간단한 순회기는 만들 수 있습니다. 그러나 교체된 노드에 다시 같은 변환을 적용해야 하는지, 완성된 결과로 보고 지나가야 하는지는 실제 변환에서 중요한 차이입니다. 함수 이름에 그 정책이 드러나면 호출자가 자기 의도를 분명히 전달할 수 있습니다.
+
+`Replace`는 교체한 같은 위치를 다시 처리합니다. 반면 `ReplaceSkip`은 삽입한 노드 수만큼 인덱스를 옮깁니다. 빈 배열을 넣으면 현재 노드를 삭제하면서 다음 형제를 놓치지 않아야 합니다. 교체 결과가 여러 개일 때는 삽입된 모든 형제를 어디까지 방문할지도 정해야 합니다. 단순한 `splice` 한 줄 뒤에 이런 정책이 숨어 있습니다.
+
+```ts
+// =======================
+// 예제 2.11: 교체 뒤 재방문 여부를 결정하는 분기 (packages/tailwindcss/src/walk.ts 137~151행)
+// =======================
+        case WalkKind.Replace: {
+          nodes.splice(offset, 1, ...result.nodes)
+          continue // Re-process at same offset
+        }
+
+        case WalkKind.ReplaceStop: {
+          nodes.splice(offset, 1, ...result.nodes)
+          return // Stop immediately
+        }
+
+        case WalkKind.ReplaceSkip: {
+          nodes.splice(offset, 1, ...result.nodes)
+          frame[1] += result.nodes.length // Advance to next sibling past replacements
+          continue
+        }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/walk.ts#L137-L151)
+
+이 코드를 보면 같은 방문자가 같은 형태의 노드를 계속 반환할 때 왜 조심해야 하는지도 알 수 있습니다. `Replace`는 같은 위치를 다시 방문하므로, 변환이 진행되지 않는 교체를 반복하면 끝나지 않을 수 있습니다. 반대로 다시 처리해야 할 지시문을 `ReplaceSkip`으로 넣으면 필요한 변환을 건너뛰게 됩니다. 순회기는 일을 대신해 주지만 어떤 결과가 완성본인지는 변환 함수가 알고 있어야 합니다.
+
+부모 문맥도 단순한 노드 참조 하나보다 풍부합니다. 방문자는 부모, 깊이, 형제 배열의 위치, 루트에서 현재 위치까지의 경로를 읽을 수 있습니다. `@apply`의 의존성을 부모 경로에 전달하거나 특정 지시문의 중첩을 금지할 때 이 정보가 필요합니다. 순회가 단순히 '모든 노드에 함수를 호출한다'는 것보다 큰 계약을 갖는 이유입니다.
+
+## 들어갈 때와 나올 때를 나눕니다
+
+`walk`는 진입 훅과 종료 훅을 구분합니다. 자식을 처리하기 전에 해야 하는 작업과 자식을 모두 처리한 뒤에야 알 수 있는 작업이 다르기 때문입니다. 예를 들어 문맥을 확인하고 하위 방문을 막는 결정은 진입 시점이 자연스럽고, 자식이 사라진 뒤 부모가 비었는지 확인하는 일은 종료 시점이 자연스럽습니다.
+
+원본은 호출 스택 대신 명시적인 스택 프레임에 노드 배열, 위치, 부모를 담습니다. 현재 위치가 양수이면 진입 단계이고, 비트 반전한 음수 위치는 종료 단계를 나타냅니다. 별도의 단계 필드를 늘리지 않고 같은 위치에서 다시 돌아왔다는 정보를 저장한 셈입니다. 이 표현을 외워야 한다기보다, 반복문이 재귀 호출의 복귀 위치를 어디에 기억하는지 이해하면 됩니다.
+
+`Skip`도 전체 순회를 끝내는 명령이 아닙니다. 현재 노드의 자식으로 내려가지 않고 종료 단계로 넘어갑니다. `Stop`은 즉시 반환합니다. 이름이 비슷한 두 동작을 혼동하면 한 지시문을 처리하려다 나머지 스타일시트를 아예 보지 못하는 버그가 생길 수 있습니다. 순회기의 결과 타입은 그래서 단순한 불리언보다 여러 동작을 명시합니다.
+
+진입 시점의 교체와 종료 시점의 교체도 완전히 같은 흐름은 아닙니다. 이미 자식을 다 방문한 뒤 새 노드를 넣는 경우에는 그 노드를 같은 진입 경로로 다시 처리하지 않습니다. 변환을 읽을 때는 어떤 액션을 반환했는지뿐 아니라 어느 훅에서 반환했는지도 확인해야 합니다. 코드 한 줄의 뜻은 주변의 순회 상태와 함께 정해집니다.
+
+## 출력기는 이제 구분자를 추측하지 않습니다
+
+파서와 변환기가 구조를 만들고 나면 출력기는 훨씬 직접적으로 일할 수 있습니다. 선언이면 속성과 값, 중요 표시를 이어 붙이고, 규칙이면 선택자와 중괄호를 출력합니다. 문자열 안의 세미콜론을 다시 문법 경계로 추측할 필요가 없습니다. 이미 선언의 값이라는 위치에 들어 있기 때문입니다.
+
+`toCss`의 at-rule 분기에는 작은 선택이 하나 있습니다.
+
+```ts
+// =======================
+// 예제 2.12: 자식이 없는 at-rule을 문장으로 출력 (packages/tailwindcss/src/ast.ts 1414~1423행)
+// =======================
+      // Print at-rules without nodes with a `;` instead of an empty block.
+      //
+      // E.g.:
+      //
+      // ```css
+      // @layer base, components, utilities;
+      // ```
+      if (node.nodes.length === 0) {
+        let css = `${indent}${node.name} ${node.params};\n`
+
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L1414-L1423)
+
+원본의 `AtRule`은 자식 배열이 비었을 때 세미콜론 형식을 출력합니다. 따라서 원문의 빈 중괄호와 본문 없는 문장을 구별해 그대로 복원하려는 자료구조가 아닙니다. 이 차이는 AST 타입을 읽을 때 예상할 수 있고, 출력 분기에서 확인할 수 있습니다. 자료구조에 기록하지 않은 차이를 출력기가 나중에 되살릴 수는 없습니다.
+
+반면 선언 값의 문자열 내용은 값 필드에 남아 있으므로 출력할 수 있습니다. 무엇을 보존하고 무엇을 정규화하는지가 서로 다른 층에서 결정됩니다. 파서는 구조를 보존하고, 변환은 Tailwind의 의미를 적용하며, 출력은 남은 구조를 일정한 형식으로 적습니다. 세 단계를 섞으면 출력 모양을 바꾸다가 파싱 의미까지 바꾸는 일이 생기기 쉽습니다.
+
+소스 맵을 켠 출력기는 문자열을 붙이는 동시에 위치를 셉니다. 이때 처음 입력을 읽던 위치가 아니라 지금 생성 중인 CSS의 위치를 기록합니다. `src`와 `dst`가 같은 노드에 있다는 점이 다시 연결됩니다. 내용과 위치를 함께 다루되, 원본과 결과의 좌표계를 구별하는 구조입니다.
+
+## 정리하면
+
+- 파서는 문자만 보지 않고 문자열, 이스케이프, 괄호, 부모 규칙의 문맥을 함께 기억합니다.
+- 사용자 정의 속성은 값의 허용 범위가 넓어 별도의 균형 검사와 종료 처리를 갖습니다.
+- AST는 CSS 구조뿐 아니라 변환에 필요한 문맥과 바깥 출력 요청도 표현합니다.
+- 노드 교체는 무엇으로 바꾸는지와 어디를 다음에 방문하는지를 함께 정하는 계약입니다.
+- 출력기는 이미 정해진 구조를 직렬화하며, 원문을 글자 그대로 복원하는 일을 약속하지 않습니다.
+
+제가 이 파서에서 배운 것은 복잡한 입력을 다룰 때 먼저 버릴 정보를 정하지 말아야 한다는 점입니다. 문자열 안의 구분자, 사용자 정의 속성의 괄호, 원본 위치는 한 번 잘못 잘라 내면 뒤의 단계가 복구할 수 없습니다. 필요한 경계를 먼저 보존한 뒤 의미를 해석하면, 변환 코드는 오히려 더 좁은 책임을 가질 수 있습니다.
+
+다음 장에서는 CSS가 아니라 컴포넌트와 템플릿의 텍스트를 읽는 Rust 스캐너로 건너갑니다. 그쪽에서는 모든 문법을 정확히 파싱하지 않으면서도 클래스 후보를 놓치지 않으려 합니다. 같은 문자열 읽기라도 무엇을 확정해야 하는지가 달라집니다.

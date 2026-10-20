@@ -1,18 +1,31 @@
-# 4부 실습: 작은 유틸리티 CSS 컴파일러
+# 4부 실습: 실제 Tailwind CSS 4.3.3의 동작 확인
 
-이 실습은 Tailwind CSS 4.3.3의 처리 경계를 이해하는 학습용 구현이다. 원본을 대체하지 않는다.
+각 장의 `reading-*.test.ts`는 설치된 실제 `tailwindcss`를 import합니다. 본문에서 읽은 준비와 빌드의 경계, CSS 파싱, 후보 문법, 테마 옵션, 유틸리티 값 해석, 변형 합성, 출력 순서, 지시문 의존성을 작은 입력으로 확인합니다. 테스트 이름은 확인하는 주장을 한국어 문장으로 적었습니다.
 
-저장소 루트에서 실행한다.
+저장소 루트에서 실행합니다.
 
 ```sh
 npx vitest run labs/04-tailwindcss
 npx tsc --noEmit -p tsconfig.json
+npm run check:links
+npm run check:book
+npm run check:style
 ```
 
-`compiler/compile.ts`의 `compile(css)`는 동기식으로 빌더를 만든다. `build(candidates)`는 유효한 후보를 누적한다. 소스 문자열은 `compiler/scanner.ts`의 `scanCandidates(source)`로 후보 목록으로 바꾼다. 입력 CSS에서 `@tailwind utilities;`가 생성 위치다. `@theme`와 `@theme inline`, 정적 `@utility`, 중첩 `@apply`를 구현한다.
+| 장 | 실행하는 주장 |
+| --- | --- |
+| `01-utility-css-and-v4` | 후보 누적, 환경 격리, 삽입 위치, 외부 로더 |
+| `02-css-parser-ast` | 문자열과 사용자 정의 속성의 경계, 오류 위치, 중첩 출력 |
+| `03-scanning-candidates` | 넓은 후보 목록의 거절, 보간 비실행, 외부 변수 사용 |
+| `04-parsing-candidates` | 괄호 안 구분자, 접두사, 분수와 수정자, 임의 값 디코딩 |
+| `05-theme` | 인라인·참조·기본·정적 옵션, 삭제, 변수 의존성 |
+| `06-utilities` | 토큰 우선순위, 간격 배수, 음수, 특별 색과 불투명도 |
+| `07-variants` | hover 조건, 적용 순서, 복합 격리, 반응형 정렬 |
+| `08-compile-output` | 입력 순서 독립성, 선언 개수, 숫자 이름, 출력 캐시 |
+| `09-directives` | 뒤의 정의 참조, 순환, 함수형 정의, 사용자 변형, 소스 정보 |
 
-지원 유틸리티는 `utilities.ts`에 열거되어 있다. `hover`, `focus`, `disabled`, `group-`와 세 상태의 조합, 테마 중단점, `min-[48rem]`, `&`를 포함한 임의 선택자 변형을 지원한다. 임의 값의 밑줄은 단순히 공백으로 바꾸므로 원본의 `url()` 및 `var()` 예외를 지원하지 않는다. 타입 힌트, 분수 크기, 함수형 `@utility`, 선택자 파서 전체, import 로더, `@source`, `@variant`, `@custom-variant`는 구현하지 않는다.
+`compiler/`는 원본의 결정을 짧게 손으로 따라가 보는 보조 도구로 유지합니다. 기존 `compiler.test.ts`의 실제 패키지 비교도 유지합니다. 선언 비교는 `Polyfills.None`을 지정하고 테마 블록을 제외한 선언을 정규화합니다. 기본 옵션의 색 혼합 fallback은 별도 테스트가 확인합니다.
 
-CSS 파서는 문자열, 주석, 괄호, 중첩 규칙을 처리한다. 사용자 정의 속성 값 안의 중괄호 블록, 라이선스 주석 보존, 소스 맵은 지원하지 않는다. 테마는 사용 여부를 추적하지 않아 일반 테마 변수를 모두 출력한다. CSS 중첩을 평탄화하거나 브라우저 접두사를 추가하지 않는다. 입력은 신뢰하는 학습용 CSS이며 범용 CSS 검증기나 보안 필터가 아니다.
+새 장별 테스트는 주장에 맞는 관찰을 사용합니다. 선택자와 미디어 조건은 출력 구조를 확인하고, 입력 순서 독립성은 전체 CSS를 비교하며, 지시문 실패는 실제 `compile`의 거절을 확인합니다. 선언 값의 일치만으로 선택자의 동등성을 대신하지 않습니다.
 
-비교 테스트는 설치된 실제 `tailwindcss`의 `compile()`에 같은 CSS와 후보를 전달한다. 개별 후보 비교는 `Polyfills.None`을 지정해 미니 구현이 다루지 않는 호환 선언 생성을 끈다. 별도 테스트는 원본 기본 옵션이 색 혼합 fallback 선언을 추가한다는 차이도 검증한다. 주석, 공백, 테마 변수 가지치기, 선택자 평탄화 때문에 전체 문자열 대신 테마 블록을 제외한 선언을 정규화해 비교한다. 이 비교만으로 선택자와 미디어 조건의 동등성을 입증하지 않는다. 변형 중첩과 hover 조건은 별도의 구조 테스트로 확인한다. Rust Oxide 코드는 읽기 대상으로만 사용하며 이 실습은 Rust를 빌드하지 않는다.
+Rust Oxide는 고정한 원본의 `scanner/`와 `extractor/`를 읽습니다. 이 실습은 Rust를 빌드하거나 실제 파일 탐색을 실행하지 않습니다. 3장의 실행 테스트는 추출 뒤 TypeScript 컴파일러의 입력 계약을 검증하며, 미니 추출기의 결과를 Rust 실행 결과로 취급하지 않습니다.

@@ -1,187 +1,496 @@
-# 8장. 후보를 모아 정렬하고 CSS로 출력하기
+# 8장. 먼저 발견한 클래스가 먼저 출력되지는 않습니다
 
-## 이 장의 질문
+클래스 목록을 뒤집었는데 CSS 출력은 그대로입니다. 저는 처음 이 결과를 보며 어딘가에서 이름을 가나다순처럼 정렬할 것이라고 생각했습니다. 그런데 `compile.ts`의 비교 함수는 변형을 먼저 보고, 속성 순서를 보고, 선언 개수를 본 다음에야 이름을 비교합니다. 출력 순서는 문자열 목록의 정렬보다 훨씬 많은 결정을 담고 있었습니다.
 
-같은 클래스 집합을 서로 다른 순서로 읽어도 같은 CSS를 만들려면 무엇을 기록해야 하는가. 이 장에서는 후보별 생성 결과를 모으고, 변형과 속성 정보를 이용해 정렬하며, 유효하지 않은 후보와 이전 결과를 캐시한다. 마지막에는 `compile(css)`와 `build(candidates)`의 서로 다른 수명을 연결한다.
+앞 장들에서 후보를 구조로 나누고, 테마를 조회하고, 선언을 만들고, 변형을 적용했습니다. 이제 여러 후보의 결과를 한 스타일시트에 모아야 합니다. 이 장에서는 `compileCandidates`의 입구부터 정렬 정보 수집, 규칙 생성, 최적화와 출력 캐시까지 따라갑니다. '같은 선언을 만들었다'와 '같은 스타일시트를 만들었다'의 차이를 읽는 장입니다.
 
-지금까지는 후보 하나를 만드는 과정을 주로 보았다. 실제 빌드에서는 수많은 후보가 여러 파일에서 들어온다. 파일 읽기 순서가 바뀌거나 같은 후보가 반복될 수 있고, 개발 중에는 새 후보만 추가될 수도 있다. 개별 생성 함수가 맞는다는 사실만으로 전체 출력이 결정적이라는 보장은 없다.
+## 후보 하나는 여러 규칙이 될 수 있습니다
 
-## 클래스 목록 순서에 출력 순서를 맡기지 않는다
-
-HTML에서 `p-4 px-2`를 적었을 때 두 클래스의 규칙을 그 순서대로 출력한다고 가정해 보자. 다른 파일에서 `px-2 p-4`를 먼저 읽으면 CSS 순서가 달라질 수 있다. 파일 시스템 탐색 순서가 바뀌었다는 이유로 스타일 결과가 달라지는 것은 바람직하지 않다.
-
-따라서 컴파일러는 자신만의 규칙 정렬 정책을 갖는다. 이 정책은 마크업의 클래스 문자열을 정리하는 포맷터의 순서와 연결될 수 있지만, 본질적으로 생성할 CSS 규칙의 순서다. 클래스 목록의 뒤에 적은 이름이 항상 이긴다는 모델을 버려야 한다.
-
-실습은 먼저 입력 후보를 `Set`으로 중복 제거한다. 각각을 디자인 시스템에서 컴파일하고 성공한 결과만 배열에 모은다. 그다음 각 결과에 정렬 메타데이터를 붙여 비교한다. 정렬 함수 안에서 CSS 문자열을 다시 파싱하지 않는다.
-
-## 원본 compileCandidates의 두 단계
-
-원본 [`compile.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L11-L79)의 `compileCandidates`는 먼저 원시 후보를 파싱해 가능한 후보 객체들을 모은다. 다음으로 각 후보가 만드는 규칙들을 생성하고 노드별 정렬 정보를 기록한다.
-
-두 단계로 나누는 이유 중 하나는 변형 순서표를 파싱 결과 전체에서 만들기 위해서다. 모든 후보에서 사용된 변형을 알아야 그 변형들을 비교하고 순서 번호를 부여할 수 있다. 규칙을 만들면서 처음 본 순서대로 번호를 주면 입력 순서에 영향을 받을 수 있다.
-
-원본 반환값은 AST 노드 배열과 노드 정렬 메타데이터 맵이다. 이 정보는 CSS 출력뿐 아니라 클래스 순서를 조회하는 API에서도 사용된다. 실습은 `CompiledCandidate`에 원문, 규칙, 변형 배열을 묶어 반환하고 정렬 과정의 보조 맵은 함수 안에서만 사용한다.
-
-같은 원문이 여러 후보 해석을 만들거나 하나의 후보가 여러 규칙을 만드는 원본 구조를 기억해야 한다. 원문 하나에 숫자 하나를 매기는 일과 노드 하나에 정렬 정보를 붙이는 일은 완전히 같지 않다. 실습은 원문 하나가 규칙 하나를 만든다는 제한으로 관계를 단순하게 한다.
-
-## 실패한 후보를 세 종류로 나누어 본다
-
-첫째, 후보 문법을 만들 수 없는 문자열이 있다. 빈 변형, 잘못된 수정자, 닫히지 않은 대괄호가 대표적이다. 둘째, 문법은 만들었지만 등록된 변형이나 값을 찾지 못하는 문자열이 있다. 셋째, 유틸리티와 변형 각각은 있지만 둘을 적용한 결과가 성립하지 않는 경우가 있다.
-
-원본 컴파일 경로는 이런 실패를 모두 유효한 AST 없음으로 모을 수 있다. `onInvalidCandidate` 콜백은 호출 문맥이 그 실패를 어떻게 처리할지 결정하게 한다. 스캔 후보를 빌드하는 경로는 실패를 집합에 기록하고, `@apply` 경로는 구체적인 오류를 낼 수 있다.
-
-실습 `DesignSystem.compileCandidate`는 성공 결과를 캐시에 저장하고 실패 원문을 `invalidCandidates`에 저장한다. 같은 일반 단어가 여러 파일에서 발견되어도 다시 파싱하지 않는다. 실패 캐시도 성능을 위한 상태지만 성공 캐시와 다른 자료구조로 두어 의미를 드러낸다.
-
-실패를 영구적인 진리처럼 저장하는 것은 아니다. 현재 디자인 시스템 안에서의 실패다. 새 테마에 색을 추가하면 이전에 실패했던 `bg-brand`가 성공할 수 있다. 그래서 테마가 바뀔 때 기존 디자인 시스템을 무조건 재사용해서는 안 된다.
-
-## 정렬의 첫 축은 변형이다
-
-변형 없는 규칙과 hover 규칙, 중단점 규칙을 같은 속성 이름만으로 정렬하면 조건 정책을 표현하기 어렵다. 원본은 변형 순서를 먼저 비교한다. 이를 위해 각 변형에 순서 번호를 부여하고 후보가 가진 변형들의 번호를 비트 마스크로 합친다.
-
-원본 [`compile.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L59-L75)의 핵심 연산은 다음과 같다.
+`compileCandidates`는 원시 후보를 받아 결과 AST와 정렬 정보를 돌려줍니다. 시작 부분의 자료구조부터 보면 이후 코드가 어떤 상황을 허용하는지 알 수 있습니다.
 
 ```ts
+// =======================
+// 예제 8.1: AST 노드마다 별도의 정렬 정보를 준비 (packages/tailwindcss/src/compile.ts 11~24행)
+// =======================
+export function compileCandidates(
+  rawCandidates: Iterable<string>,
+  designSystem: DesignSystem,
+  {
+    onInvalidCandidate,
+    respectImportant,
+  }: { onInvalidCandidate?: (candidate: string) => void; respectImportant?: boolean } = {},
+) {
+  let nodeSorting = new Map<
+    AstNode,
+    { properties: { order: number[]; count: number }; variants: bigint; candidate: string }
+  >()
+  let astNodes: AstNode[] = []
+  let matches = new Map<string, Candidate[]>()
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L11-L24)
+
+`nodeSorting`의 키는 후보 문자열이 아니라 AST 노드입니다. 후보 하나가 여러 해석과 생성 함수를 거쳐 여러 규칙을 만들 수 있기 때문입니다. 각 규칙은 사용한 속성과 선언 개수가 다를 수 있으므로 같은 문자열에 정렬 정보 하나만 붙이면 충분하지 않습니다. 생성 결과의 단위와 입력의 단위를 구별한 구조입니다.
+
+반면 `matches`는 원시 문자열을 후보 배열에 연결합니다. 이 자료는 파싱 결과를 보관하는 단계입니다. 문자열 하나에서 여러 후보 객체가 나올 수 있다는 계약이 여기에서도 유지됩니다. `Map<string, Candidate[]>`와 `Map<AstNode, ...>`는 비슷한 맵 두 개가 아니라 서로 다른 단계의 관계를 나타냅니다.
+
+`properties` 안에 `order`와 `count`가 따로 있습니다. 어떤 속성을 사용하는지와 선언이 몇 개인지는 같은 정보가 아닙니다. 같은 속성이 두 번 나올 수도 있고, 정렬 표에 없는 사용자 정의 속성이 선언 개수에는 포함될 수도 있습니다. 뒤의 비교 함수가 두 정보를 다른 목적으로 사용하기 때문에 처음부터 구별합니다.
+
+`variants`는 `bigint`입니다. 변형 이름 목록을 매번 비교하는 대신, 정렬 그룹을 비트 집합으로 표현합니다. 이 숫자는 스타일의 의미 자체를 담는 것이 아니라 정렬에 필요한 변형 조합을 압축한 자료입니다. 실제 적용에 쓰인 변형 객체와 정렬용 정보가 다른 형태라는 점을 기억하면 좋습니다.
+
+## 실패한 후보는 여러 지점에서 드러납니다
+
+첫 반복문은 이미 실패했다고 알려진 이름을 건너뛰고, 그렇지 않으면 후보를 파싱합니다.
+
+```ts
+// =======================
+// 예제 8.2: 이전 실패와 현재 파싱 실패를 구분 (packages/tailwindcss/src/compile.ts 26~40행)
+// =======================
+  // Parse candidates and variants
+  for (let rawCandidate of rawCandidates) {
+    if (designSystem.invalidCandidates.has(rawCandidate)) {
+      onInvalidCandidate?.(rawCandidate)
+      continue // Bail, invalid candidate
+    }
+
+    let candidates = designSystem.parseCandidate(rawCandidate)
+    if (candidates.length === 0) {
+      onInvalidCandidate?.(rawCandidate)
+      continue // Bail, invalid candidate
+    }
+
+    matches.set(rawCandidate, candidates)
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L26-L40)
+
+`invalidCandidates`는 같은 환경에서 다시 처리할 필요가 없는 이름을 기억합니다. 소스 스캐너가 일반 단어도 전달할 수 있으므로 실패 결과 역시 반복될 수 있습니다. 성공한 CSS만 캐시하면 같은 무효 단어를 계속 파싱하게 됩니다. 실패를 데이터로 남기는 이유는 예외적인 오류를 숨기려는 것이 아니라, 이 파이프라인에서 실패 후보가 정상적으로 많이 나타날 수 있기 때문입니다.
+
+파싱 결과가 비면 콜백을 부르고 다음 이름으로 넘어갑니다. 반대로 후보 객체가 생겨도 아직 생성에 실패할 수 있습니다. 테마 값이 없거나 유틸리티가 수정자를 받아들이지 않거나 변형이 적용되지 않으면 결과 규칙이 없습니다. 그래서 뒤의 생성 반복에는 `found`라는 별도 표시가 있습니다.
+
+```ts
+// =======================
+// 예제 8.3: 여러 해석 중 실제 규칙이 나온 경우만 성공 (packages/tailwindcss/src/compile.ts 50~59행)
+// =======================
+  // Create the AST
+  for (let [rawCandidate, candidates] of matches) {
+    let found = false
+
+    for (let candidate of candidates) {
+      let rules = designSystem.compileAstNodes(candidate, flags)
+      if (rules.length === 0) continue
+
+      found = true
+
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L50-L59)
+
+하나의 해석이 실패했다고 다른 해석까지 즉시 버리지 않습니다. 모든 후보를 검토하면서 규칙이 하나라도 만들어졌는지 기록합니다. 마지막까지 결과가 없으면 그 원시 문자열을 무효 후보로 알립니다. 구문 분석 성공과 실제 코드 생성 성공을 하나의 불리언으로 합치지 않은 구조입니다.
+
+이 구분은 오류를 찾을 때도 유용합니다. `bg-missing`이 출력되지 않는다면 먼저 루트와 값으로 해석되었는지, 그다음 색을 찾았는지, 마지막으로 변형이 적용되었는지 나누어 볼 수 있습니다. '클래스가 안 된다'는 하나의 증상을 서로 다른 단계의 실패로 좁힐 수 있습니다. 파이프라인의 자료구조가 디버깅의 질문 순서도 만들어 줍니다.
+
+## 선택자는 해석한 값이 아니라 원문에서 만듭니다
+
+`compileAstNodes`는 기본 유틸리티의 선언들을 얻은 다음 클래스 선택자를 만듭니다. 이때 사용하는 것은 해석된 값이 아니라 `candidate.raw`입니다.
+
+```ts
+// =======================
+// 예제 8.4: 원래 클래스 이름과 선언 정렬 정보를 연결 (packages/tailwindcss/src/compile.ts 141~157행)
+// =======================
+  let selector = `.${escape(candidate.raw)}`
+
+  for (let nodes of asts) {
+    let propertySort = getPropertySort(nodes)
+
+    // If the candidate itself is important then we want to always mark
+    // the utility as important. However, at a design system level we want
+    // to be able to opt-out when using things like `@apply`
+    if (candidate.important || respectImportant) {
+      applyImportant(nodes)
+    }
+
+    let node: StyleRule = {
+      kind: 'rule',
+      selector,
+      nodes,
+    }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L141-L157)
+
+`bg-[red]`의 값은 `red`가 되었어도 HTML에 붙은 이름은 여전히 `bg-[red]`입니다. 선택자에서 그 원문을 잃으면 만든 선언을 실제 요소에 연결할 수 없습니다. 콜론과 대괄호 같은 문자는 CSS 선택자 문법에 맞게 이스케이프합니다. 값의 디코딩과 클래스 이름의 이스케이프는 서로 다른 방향의 변환입니다.
+
+`getPropertySort`는 변형을 적용하기 전에 기본 선언 쪽에서 정렬 정보를 모읍니다. 유틸리티가 어떤 속성들을 다루는지와 변형이 어떤 조건을 더하는지는 별개의 정렬 축입니다. 두 정보를 따로 계산한 뒤 나중에 합칩니다. 선택자 문자열을 통째로 분석해 두 종류의 정보를 다시 추론하지 않습니다.
+
+중요 표시도 여기에서 선언에 적용합니다. 후보 자체에 `!`가 있으면 항상 반영하지만, 디자인 시스템 전체의 important 정책은 `RespectImportant` 플래그에 따라 달라질 수 있습니다. `@apply`처럼 선언을 다른 규칙 안에 넣는 경로는 전역 정책을 따로 취급할 필요가 있습니다. 같은 후보 생성 함수를 여러 용도로 쓰기 위해 적용 범위를 명시합니다.
+
+중요 표시를 붙이는 순회는 `at-root` 노드를 건너뜁니다. 유틸리티의 부가 키프레임이나 `@property`까지 일반 선언처럼 중요하게 만들면 의미가 달라질 수 있기 때문입니다. '모든 선언에 적용한다'는 설명도 어느 하위 트리가 해당 유틸리티의 직접 선언인지 구별해야 정확합니다.
+
+## 변형을 비트 집합으로 바꿉니다
+
+이제 생성한 각 규칙에 변형 순서를 붙입니다. 디자인 시스템이 변형 비교 결과를 정렬 그룹 인덱스로 만들었다는 점은 앞 장에서 읽었습니다.
+
+```ts
+// =======================
+// 예제 8.5: 사용한 변형 그룹을 bigint 비트로 기록 (packages/tailwindcss/src/compile.ts 60~75행)
+// =======================
+      for (let { node, propertySort } of rules) {
+        // Track the variant order which is a number with each bit representing a
+        // variant. This allows us to sort the rules based on the order of
+        // variants used.
         let variantOrder = 0n
         for (let variant of candidate.variants) {
           variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)
         }
+
+        nodeSorting.set(node, {
+          properties: propertySort,
+          variants: variantOrder,
+          candidate: rawCandidate,
+        })
+        astNodes.push(node)
+      }
 ```
 
-번호가 0인 변형은 첫 비트, 1인 변형은 다음 비트를 차지한다. 후보에 여러 변형이 있으면 OR 연산으로 합친다. 같은 변형을 어떤 순서로 합쳐도 마스크는 같고, 변형이 없으면 0이다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L60-L75)
 
-여기서 마스크가 변형 적용 순서를 대신한다고 오해하면 안 된다. `hover:md`와 `md:hover`의 합성 순서는 후보 배열에 남아 있다. 마스크는 후보들을 출력 순서로 비교하는 요약 정보다. 같은 마스크여도 AST 의미가 같다는 증거는 아니다.
+그룹 인덱스만큼 `1n`을 이동시켜 OR로 합칩니다. 변형이 없으면 0이고, 사용한 그룹의 비트들이 켜집니다. 같은 변형 그룹이 여러 번 나타나도 같은 비트만 켜집니다. 이 자료는 변형 적용 순서를 재현하려는 목록이 아니라 어떤 정렬 그룹들이 포함되었는지를 나타냅니다.
 
-`bigint`를 쓰는 이유는 비트 위치를 일반적인 32비트 비트 연산의 범위에 묶지 않기 위해서다. 실습도 같은 자료형을 사용한다. 변형 개수가 적더라도 표현 방식이 정렬 정책을 명확하게 보여 준다.
+왜 일반 숫자가 아니라 `bigint`일까요? 코드가 변형 그룹 수만큼 비트를 사용하기 때문입니다. JavaScript의 일반 비트 연산 범위에 정렬 그룹을 억지로 맞출 필요 없이 더 많은 위치를 표현할 수 있습니다. 이 선택은 변형의 실제 CSS 의미를 바꾸지 않으면서 정렬용 자료의 표현 범위를 넓힙니다.
 
-실습은 모든 컴파일 결과의 변형을 모아 정렬한 뒤 비교 결과가 같은 변형들을 한 순서로 묶는다. 이름 있는 `md`와 같은 값을 가진 `min-[48rem]`이 동일한 비교 그룹에 들어갈 수 있다. 숫자 순서와 단위 그룹 정책은 앞 장의 `compareVariants`가 맡는다.
+이 비트 집합만으로 모든 후보의 순서가 결정되지는 않습니다. 같은 변형을 사용하는 여러 유틸리티는 같은 비트 집합을 가질 수 있습니다. 그때는 속성 순서와 선언 개수, 이름이 다음 기준이 됩니다. 정렬 키를 하나의 숫자로 전부 압축하지 않고 독립적인 축을 순서대로 비교합니다.
 
-## 속성 순서는 알파벳 순서가 아니다
+순서가 바뀐 변형 조합이 같은 비트 집합을 갖더라도 적용 트리가 같다는 뜻은 아닙니다. AST는 후보의 변형 배열대로 이미 만들어졌고, 정렬 키는 그 이후 별도로 계산됩니다. 의미의 동등성과 출력 순서의 동률은 다른 관계입니다. 이 구분이 없으면 비트 연산을 보고 변형 순서는 중요하지 않다고 잘못 결론 내릴 수 있습니다.
 
-변형 마스크가 같으면 선언 속성의 순서를 비교한다. 원본은 [`property-order.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/property-order.ts#L1-L63)에 전역 속성 목록을 둔다. 마진 전체, 축별 마진, 방향별 마진처럼 더 넓은 선언과 더 구체적인 선언의 관계를 고려한 순서다.
+## 속성 순서표에는 라이브러리의 정책이 있습니다
 
-이 목록을 사전순으로 바꾸면 같은 정책이 유지되지 않는다. 속성 이름의 철자는 축약과 확장의 관계를 그대로 표현하지 않기 때문이다. 정렬은 CSS 속성 체계에 대한 선택을 포함하며 단순히 안정적인 순서를 만들기만 하면 되는 작업이 아니다.
-
-실습은 지원하는 속성만 포함한 작은 목록을 사용한다. `padding`이 `padding-inline`보다 앞에 오고, 기본 배치와 색 등의 순서를 고정한다. 전체 Tailwind의 수많은 속성과 보조 정렬 토큰은 포함하지 않는다.
-
-규칙이 선언을 여러 개 가지면 속성 번호 집합을 정렬된 배열로 만든다. 비교할 때는 처음으로 다른 번호를 찾는다. 하나의 최소 번호만 저장하면 같은 첫 속성을 가진 복합 유틸리티들의 나머지 속성 차이를 표현할 수 없다.
-
-원본의 [`getPropertySort`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L348-L392)는 선언 개수도 따로 센다. 속성 번호는 집합이므로 같은 속성이 두 번 나타나도 번호 하나지만, 선언 개수는 두 개다. 서로 다른 메타데이터를 같은 숫자로 뭉뚱그리지 않는다.
-
-## 선언 개수와 마지막 이름 비교
-
-속성 순서 비교가 같으면 원본은 선언 개수를 비교한다. 더 많은 선언을 가진 규칙이 먼저 오는 정책이다. 그다음 후보 이름 비교로 동률을 깨뜨린다. [`compile.ts`의 정렬 함수](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L82-L118)에 이 순서가 드러난다.
-
-선언 개수를 이용하면 여러 속성을 함께 설정하는 복합 유틸리티와 더 작은 유틸리티 사이에 일관된 순서를 둘 수 있다. 그렇다고 이 숫자 하나가 모든 CSS 충돌을 해결한다는 뜻은 아니다. 앞의 변형과 속성 순서, 선택자와 CSS 자체의 캐스케이드 규칙이 함께 작동한다.
-
-실습도 선언 개수까지 사용한다. 마지막 이름 비교는 일반 문자열 비교다. 원본은 [`utils/compare.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/compare.ts#L1-L61)의 숫자 구간을 수로 비교하는 함수를 사용한다. 따라서 `p-2`와 `p-10` 같은 동률 후보의 마지막 순서가 실습과 다를 수 있다.
-
-이 차이를 “알파벳순”이라는 한 단어로 숨기지 않는다. 둘 다 결정적인 순서를 만들지만 같은 순서를 만드는 것은 아니다. 실습 테스트는 자신이 정한 순서의 결정성을 확인하고, 원본의 전체 순서와 같다고 주장하지 않는다.
-
-원본에는 `--tw-sort` 같은 보조 정렬 정보를 읽는 분기도 있다. 실제 출력 속성만으로 원하는 순서를 표현하기 어려운 유틸리티에 도움이 된다. 실습은 이 기능을 생략하고 사용한 실제 선언 속성만 수집한다.
-
-## 결정성을 테스트하는 방법
-
-가장 직접적인 테스트는 같은 클래스 집합과 뒤집은 집합을 각각 컴파일하는 것이다. 결과의 원문 순서가 같아야 한다. 이 검사는 정렬 함수가 입력 순서나 등록 호출 순서에 실수로 의존하지 않는지 보여 준다.
-
-실습 테스트는 `flex`, 배경색, 패딩, 축별 패딩, hover 패딩, 중단점 flex를 섞는다. 기본 규칙 안의 속성 순서와 변형 규칙 사이의 순서를 동시에 확인한다. 다만 한 테스트에 모든 유틸리티를 넣어 거대한 스냅샷으로 만들지는 않는다. 실패했을 때 어떤 정렬 축이 바뀌었는지 읽을 수 있어야 한다.
-
-원본 [`sort.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/sort.test.ts#L18-L85)에는 여러 클래스 목록에서 같은 디자인 시스템을 재사용하는 경우와 새 디자인 시스템을 만드는 경우가 있다. 캐시가 정렬 순서를 바꾸지 않아야 한다는 관찰을 담고 있다.
-
-원본의 [`sort.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/sort.ts#L1-L30)는 `compileCandidates`의 순서 정보를 다시 클래스 목록과 연결한다. 모르는 클래스에는 `null`을 남긴다. CSS 생성 순서를 편집 도구가 사용할 수 있는 숫자로 노출하는 작은 연결 함수다.
-
-실습은 이 외부 클래스 정렬 API를 구현하지 않는다. 대신 `compileCandidates`가 반환하는 레코드의 `raw`를 테스트에서 읽어 순서를 확인한다. 실제 라이브러리의 포맷터 연동까지 구현한 것처럼 범위를 넓히지 않는다.
-
-## 캐시를 어디에 둘 것인가
-
-원시 후보 문자열은 파싱에 편한 캐시 키다. 그러나 그 문자열의 의미는 테마와 유틸리티 등록, 변형 등록에 의존한다. 전역 Map에 원문만 키로 저장하면 다른 프로젝트나 다른 CSS 입력에서 결과를 잘못 재사용할 수 있다.
-
-실습은 `DesignSystem` 인스턴스 안에 캐시를 둔다. `compile(css)`가 새 테마와 새 등록소, 새 디자인 시스템을 만들므로 CSS 입력의 수명과 캐시 수명이 맞는다. 같은 빌더 안에서는 환경이 바뀌지 않는다는 전제로 원문 키를 사용할 수 있다.
-
-원본 [`design-system.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/design-system.ts#L69-L107)는 파싱한 변형, 파싱한 후보, 컴파일한 AST를 서로 다른 캐시로 둔다. 컴파일 플래그에 따른 맵도 있다. 파싱 결과와 출력 결과의 재사용 조건이 완전히 같지 않다는 점을 드러낸다.
-
-원본에서는 전역 중요 표시를 존중할지 같은 옵션이 결과에 영향을 줄 수 있다. 따라서 후보 객체만으로 컴파일 결과를 캐시하면 충분하지 않은 경우가 생긴다. 실습은 전역 중요 표시를 지원하지 않아 원문 후보 하나로 성공 결과를 캐시한다.
-
-캐시 적중을 테스트할 때 시간을 재는 방식은 필요 없다. 같은 디자인 시스템에서 같은 후보를 두 번 컴파일하고 같은 결과 객체를 돌려주는지 확인하면 된다. 실습 테스트는 참조 동일성과 실패 집합을 관찰한다. 처리 시간에 따라 성공과 실패가 달라지는 불안정한 테스트를 만들지 않는다.
-
-## 캐시한 AST는 공유 가능한 값인가
-
-성공 결과에 AST가 들어 있으므로 캐시를 읽는 쪽이 그 노드를 수정하면 다음 호출 결과도 바뀔 수 있다. 실습은 생성 함수 결과를 복사한 뒤 중요 표시와 변형을 적용한다. `@apply`도 캐시 노드의 자식을 복사해 삽입한다.
-
-빌드 출력에서 CSS 문자열을 만드는 과정은 노드를 수정하지 않는다. 따라서 생성된 노드를 정렬해 출력하는 데는 같은 참조를 사용할 수 있다. 모든 경로에서 무조건 깊은 복사를 하는 것과 아무 경로에서도 복사하지 않는 것 사이에 소유권 경계를 정하는 것이다.
-
-원본도 캐시한 AST를 사용하는 여러 경로에서 소스 위치와 복사를 신경 쓴다. 캐시가 있으면 값 계산만 빨라지는 것이 아니라 공유 객체의 변경 가능성이 설계 조건으로 들어온다. 선언에 중요 표시를 붙이는 작은 변경도 캐시 소유권과 연결된다.
-
-실습의 공개 클래스가 완전히 불변인 객체를 보장하는 것은 아니다. 이 부의 사용 경로는 등록이 끝난 뒤 빌드를 수행한다. 사용자가 내부 맵을 임의로 바꾸면서 캐시가 자동으로 무효화되기를 기대하는 API는 제공하지 않는다. 실제 확장 가능한 도구로 만들 때는 등록 단계와 빌드 단계를 더 엄격하게 분리할 수 있다.
-
-## compile은 환경을 준비하고 build는 후보를 누적한다
-
-실습 `compile`은 CSS를 파싱하고 테마와 사용자 정의 유틸리티를 수집한다. 준비된 AST에서 지시문을 처리한 뒤 빌더를 반환한다. 이때 CSS 입력은 빌더 수명 동안 고정된다.
-
-`build`는 새 후보 목록을 받는다. 이미 포함된 후보는 건너뛰고, 새 후보 중 실제로 컴파일되는 것만 집합에 추가한다. 유효한 후보가 추가되었을 때만 출력 트리를 다시 만들고 정렬한다. 추가가 없으면 이전 CSS 문자열을 반환한다.
-
-`labs/04-tailwindcss/compiler/compile.ts`의 변화 감지 부분이다.
+속성 정렬은 CSS 속성 이름의 사전순이 아닙니다. `property-order.ts`의 배열이 순서표입니다. 일부 주석은 그 순서를 고른 질문을 그대로 남깁니다.
 
 ```ts
-      let changed = !hasBuilt
-      for (const candidate of incoming) {
-        if (!candidates.has(candidate) && design.compileCandidate(candidate)) {
-          candidates.add(candidate)
-          changed = true
-        }
-      }
-      if (!changed) {
-        return previous
-      }
+// =======================
+// 예제 8.6: 넓은 범위의 inset을 개별 방향보다 먼저 배치 (packages/tailwindcss/src/property-order.ts 1~19행)
+// =======================
+export default [
+  'container-type',
+
+  'pointer-events',
+  'visibility',
+  'position',
+
+  // How do we make `inset-x-0` come before `top-0`?
+  'inset',
+  'inset-inline',
+  'inset-block',
+  'inset-inline-start',
+  'inset-inline-end',
+  'inset-block-start',
+  'inset-block-end',
+  'top',
+  'right',
+  'bottom',
+  'left',
 ```
 
-첫 호출은 후보가 비어 있어도 기본 CSS와 `@apply` 결과를 출력해야 하므로 `hasBuilt`로 구분한다. 이후 빈 배열을 전달하는 것은 후보를 모두 삭제하라는 뜻이 아니다. 이 빌더의 계약은 누적이다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/property-order.ts#L1-L19)
 
-원본 [`compileAst`의 build](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L733-L814)에도 후보는 추가만 되고 제거되지 않는다는 가정을 설명하는 주석이 있다. 이 사실을 놓치면 파일에서 클래스를 삭제한 뒤 같은 빌더에 남은 후보만 전달하면 CSS에서도 제거될 것이라고 기대할 수 있다.
+`inset`과 축 방향 속성들을 개별 `top`, `right`, `bottom`, `left`보다 앞에 둡니다. 마진 쪽에도 넓은 범위와 개별 방향의 순서를 묻는 주석이 있습니다. 스타일시트에서 여러 유틸리티가 겹칠 때 어떤 종류의 규칙을 먼저 놓을지 라이브러리가 명시한 정책입니다.
 
-삭제를 정확히 처리하려면 후보별 참조 수나 전체 재스캔, 빌더 재생성 같은 추가 정책이 필요하다. 실습은 그 정책을 구현하지 않는다. 누적 빌더라는 계약을 테스트와 문서에 명시하고 환경 재생성 경계를 독자에게 보인다.
+이 배열을 브라우저의 공식 속성 우선순위라고 읽어서는 안 됩니다. CSS 자체가 속성 이름 목록에 이런 전역 순서를 부여하는 것이 아니라, Tailwind가 생성 규칙을 안정적으로 배치하기 위해 정한 순서입니다. 사용자가 HTML의 클래스 순서를 바꾸는 것으로 이 정책을 덮어쓰는 구조도 아닙니다.
 
-## 생성 위치가 없는 경우
+순서표에는 실제 CSS 속성뿐 아니라 내부 정렬 목적의 이름도 있습니다. `--tw-container-component` 같은 항목은 관련 규칙을 어느 그룹 앞뒤에 둘지 표현합니다. 최종 출력의 문법과 컴파일러가 정렬에 사용하는 어휘가 완전히 같지 않은 것입니다. AST에 내부 노드가 있듯 정렬에도 내부 정보가 있습니다.
 
-`@tailwind utilities`는 발견한 후보의 규칙을 넣을 위치다. 입력 CSS에 이 위치가 없으면 실습은 후보를 클래스 규칙으로 출력하지 않는다. 그러나 일반 규칙 안의 `@apply`는 준비 단계에서 처리하므로 동작할 수 있다.
+이 정책을 이해하면 스타일 충돌을 볼 때 HTML 문자열의 마지막 이름부터 보는 습관을 줄일 수 있습니다. 클래스의 나열 순서는 선택자가 어떤 CSS 규칙에 매칭되는지의 목록이지, 여기에서 생성된 규칙의 순서 그 자체가 아닙니다. 실제 출력과 정렬 기준을 확인해야 어느 선언이 뒤에 놓이는지 알 수 있습니다.
 
-이 차이는 자동 후보 생성과 명시적 지시문 확장을 구별한다. 스캐너에서 `grid`를 찾았다는 이유만으로 스타일시트 맨 끝에 무조건 붙이지 않는다. 작성자가 유틸리티 삽입 위치를 제공했는지가 출력 계약에 들어간다.
+## 사용한 속성 목록과 선언 개수는 다르게 셉니다
 
-원본도 유틸리티 노드가 없을 때 준비된 AST를 최적화해 캐시하는 별도 경로를 가진다. 실습 테스트는 `@tailwind utilities` 없이 `.button` 안에서 `@apply flex`를 사용하고, `build(['grid'])`가 grid 규칙을 추가하지 않는지 확인한다.
+`getPropertySort`는 선언 트리를 순회하며 정렬표 인덱스를 집합에 넣고 선언 개수는 별도로 늘립니다.
 
-삽입 위치가 여러 번 나오면 실습은 첫 번째만 남긴다. 원본 `index.ts` 역시 추가 `@tailwind utilities` 노드를 제거한다. 이 규칙을 두지 않으면 같은 후보 집합이 여러 번 출력되어 중복과 예상하지 못한 순서가 생길 수 있다.
+```ts
+// =======================
+// 예제 8.7: 중첩 선언에서 정렬 정보를 모으는 준비 (packages/tailwindcss/src/compile.ts 349~367행)
+// =======================
+function getPropertySort(nodes: AstNode[]) {
+  // Determine sort order based on properties used
+  let order = new Set<number>()
+  let count = 0
+  let q: AstNode[] = nodes.slice()
 
-## CSS 문자열 캐시의 마지막 경계
+  let seenTwSort = false
 
-원본의 [`compile`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L820-L854)는 AST 빌더를 감싸 CSS 문자열을 반환한다. 새 AST가 이전 AST와 같은 참조면 기존 문자열을 재사용한다. AST 계산 캐시와 직렬화 결과 캐시가 서로 다른 층이라는 뜻이다.
+  while (q.length > 0) {
+    // SAFETY: At this point it is safe to use TypeScript's non-null assertion
+    // operator because we guarded against `q.length > 0` above.
+    let node = q.shift()!
+    if (node.kind === 'declaration') {
+      // Empty strings should still be counted, e.g.: `--tw-foo:;` is valid
+      if (node.value === undefined) continue
 
-실습은 더 단순한 `changed` 플래그와 이전 문자열로 같은 목적을 표현한다. 새 유효 후보가 없다면 문자열을 다시 만들지 않는다. 원본처럼 AST 개수와 외부 변수 사용 여부에 따른 추가 최적화 조건까지 구현하지는 않는다.
+      count++
 
-이 캐시는 출력이 환경과 후보 집합에 대해 결정적이라는 전제 위에 있다. 출력기에 현재 시각이나 무작위 값을 넣으면 같은 집합이어도 결과가 달라져 캐시 계약이 깨진다. 컴파일러의 순수한 변환 부분과 파일 감시 같은 외부 상태를 분리하는 이유가 다시 나타난다.
+      if (seenTwSort) continue
+```
 
-## 실제 패키지와 무엇을 비교하는가
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L349-L367)
 
-전체 문자열 비교는 작은 구현에 지나치게 넓은 계약을 요구한다. 원본은 주석을 넣고, 사용하지 않는 테마 변수를 제거하고, 규칙을 평탄화하거나 병합할 수 있다. 실습은 중첩과 일반 테마 변수를 그대로 남긴다.
+`nodes.slice()`로 시작한 큐는 원래 노드 배열을 직접 줄이지 않으면서 순회할 수 있게 합니다. 규칙이나 at-rule이면 자식을 큐에 추가합니다. 기본 유틸리티도 여러 중첩 규칙을 만들 수 있으므로 최상위 선언만 보는 것으로는 충분하지 않습니다. 단, 모든 내부 노드 종류를 무조건 내려가는 것은 아니며 코드가 지정한 규칙 종류를 따릅니다.
 
-테스트의 `declarations` 함수는 CSS를 파싱하고 테마 규칙은 건너뛴 뒤 선언의 속성, 값, 중요 표시를 모아 정렬한다. 이 값들을 실제 패키지와 비교한다. 개별 후보 비교에는 `Polyfills.None`을 전달해 핵심 선언 범위를 맞추고, 기본 호환 출력의 차이는 별도 테스트로 고정한다.
+값이 `undefined`인 선언은 세지 않고 빈 문자열은 셉니다. 주석은 `--tw-foo:;` 같은 빈 사용자 정의 속성 선언이 유효하다는 예를 듭니다. 거짓 같은 값인지 한 번에 검사하면 빈 문자열까지 사라질 수 있습니다. 데이터의 '없음'과 '비어 있음'을 구별하는 결정이 정렬 정보에도 영향을 줍니다.
 
-이 정규화는 의미를 지우는 행위이기도 하다. 선언의 원래 순서와 선택자, 미디어 조건을 제거하므로 그 부분의 동등성은 증명하지 않는다. 그래서 변형과 정렬은 별도의 구조 테스트를 갖는다. 테스트를 간단히 만들기 위해 제거한 정보가 무엇인지 설명해야 비교 결과를 과장하지 않을 수 있다.
+속성 인덱스는 집합에 넣기 때문에 같은 속성이 반복되어도 순서 목록에는 한 번만 들어갑니다. 반면 `count`는 선언마다 증가합니다. 같은 속성의 fallback 선언을 여러 개 가진 규칙과 선언 하나인 규칙은 사용 속성 집합이 같아도 개수가 다를 수 있습니다. 두 정보를 따로 수집한 이유가 여기에서 드러납니다.
 
-또한 빈 출력끼리 같아지는 오류를 피하려고 실제 패키지의 선언 배열이 비어 있지 않은지 먼저 확인한다. 두 컴파일러가 모두 아무것도 출력하지 않았다는 이유로 지원 기능이 같다고 통과하지 않게 한다.
+## --tw-sort는 출력할 속성이 아닙니다
 
-## 원본과의 차이
+정렬 정보 수집에는 특별한 선언도 있습니다. `--tw-sort`가 알려진 순서표 항목을 값으로 가지면, 그 항목을 정렬 기준에 추가하고 이후 속성 인덱스 수집을 멈춥니다.
 
-- 원문 하나에서 규칙 하나를 만든다. 다중 후보 및 다중 규칙 정렬은 없다.
-- 속성 순서 목록은 지원한 속성만 포함한다.
-- 마지막 후보 이름 비교는 원본의 숫자 구간 비교와 다르다.
-- 파싱, 변형, 컴파일 플래그별 캐시 대신 성공 AST와 실패 집합만 둔다.
-- 테마 변수 사용 추적, AST 최적화, 소스 맵, 호환 선언 생성은 없다.
-- 후보 삭제를 지원하지 않는 누적 빌더다.
+```ts
+// =======================
+// 예제 8.8: 내부 정렬 힌트와 자식 규칙 순회 (packages/tailwindcss/src/compile.ts 369~390행)
+// =======================
+      if (node.property === '--tw-sort') {
+        let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.value ?? '')
+        if (idx !== -1) {
+          order.add(idx)
+          seenTwSort = true
+          continue
+        }
+      }
 
-## 정리와 연습 문제
+      let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)
+      if (idx !== -1) order.add(idx)
+    } else if (node.kind === 'rule' || node.kind === 'at-rule') {
+      for (let child of node.nodes) {
+        q.push(child)
+      }
+    }
+  }
 
-전체 컴파일은 개별 유틸리티 생성의 단순 반복이 아니다. 후보 전체에서 변형 순서를 정하고, 선언 속성과 개수로 규칙을 정렬하며, 환경에 묶인 캐시를 재사용한다. `compile`과 `build`의 수명을 나누면 준비 비용과 반복 생성 비용을 구분할 수 있다.
+  return {
+    order: Array.from(order).sort((a, z) => a - z),
+    count,
+  }
+```
 
-1. 원본의 숫자 구간 비교를 참고해 실습의 마지막 이름 비교를 바꾼다. 해답 방향은 `p-2`, `p-10`, 같은 숫자의 다른 철자에 대한 정책을 명시하는 것이다.
-2. 후보 삭제를 지원하는 별도 빌더를 설계한다. 해답 방향은 누적 API를 조용히 바꾸지 말고 전체 집합 교체 또는 참조 수 모델 중 하나를 선택하는 것이다.
-3. 같은 후보를 서로 다른 테마에서 컴파일하는 테스트를 만든다. 해답 방향은 캐시가 인스턴스 밖으로 새지 않는지 확인하는 것이다.
-4. 선언 정규화 비교를 선택자와 미디어 조건까지 포함하도록 확장한다. 해답 방향은 중첩 구조를 일관된 경로 표현으로 바꾸되 원본의 규칙 병합과 목록 선택자를 어떻게 처리할지 먼저 결정하는 것이다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L369-L390)
+
+`seenTwSort`가 켜져도 선언 개수는 계속 셉니다. 앞에서 `count++`가 먼저 실행되기 때문입니다. 또한 힌트를 만나기 전에 이미 모은 인덱스를 지우는 코드는 없습니다. 따라서 이 기능을 '기존 목록을 언제나 하나의 값으로 완전히 대체한다'고 설명하면 정확하지 않습니다. 실제 순서와 상태 갱신을 함께 읽어야 합니다.
+
+이 힌트가 필요한 이유는 내부 구현 속성만으로 사람이 기대하는 유틸리티 가족을 판단하기 어려운 경우가 있기 때문입니다. `size`처럼 폭과 높이를 함께 다루거나 여러 사용자 정의 변수를 사용하는 기능이 특정 위치에 정렬되어야 할 수 있습니다. 생성 함수가 내부 선언으로 정렬 의도를 전달하고, 정렬 단계가 그것을 소비합니다.
+
+최적화는 `--tw-sort` 선언을 최종 CSS에 남기지 않습니다. 이 선언은 브라우저가 사용할 사용자 값이 아니라 컴파일 단계 사이의 정보입니다. 원본의 `optimizeAst`는 선언 변환의 시작에서 이 속성을 건너뜁니다. 임시 정보가 어디에서 생성되고 어디에서 소비·제거되는지 끝까지 따라가야 전체 설계가 보입니다.
+
+실제 패키지 테스트에서는 내부 힌트를 사용하는 유틸리티를 빌드한 뒤 최종 출력에 `--tw-sort`가 없는지 확인합니다. 내부 정렬 정보를 직접 고정하는 대신 사용자에게 나가는 결과가 깨지지 않는지 보는 검증입니다. 정렬 기준의 존재와 출력에 남길 정보의 경계를 함께 지킵니다.
+
+## 비교 함수는 네 단계로 읽습니다
+
+이제 실제 `sort` 비교 함수를 읽을 차례입니다. 먼저 변형 비트 집합을 비교합니다.
+
+```ts
+// =======================
+// 예제 8.9: 변형 순서가 가장 먼저 적용 (packages/tailwindcss/src/compile.ts 83~95행)
+// =======================
+  astNodes.sort((a, z) => {
+    // SAFETY: At this point it is safe to use TypeScript's non-null assertion
+    // operator because if the ast nodes didn't exist, we introduced a bug
+    // above, but there is no need to re-check just to be sure. If this relied
+    // on pure user input, then we would need to check for its existence.
+    let aSorting = nodeSorting.get(a)!
+    let zSorting = nodeSorting.get(z)!
+
+    // Sort by variant order first
+    if (aSorting.variants - zSorting.variants !== 0n) {
+      return Number(aSorting.variants - zSorting.variants)
+    }
+
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L83-L95)
+
+주석은 `nodeSorting.get(node)!`의 단언이 왜 가능한지도 설명합니다. 바로 앞에서 모든 결과 노드에 정렬 정보를 넣었으므로, 여기에서 정보가 없으면 외부 입력 오류가 아니라 내부 구현 오류입니다. 같은 비어 있을 수 있는 맵 조회라도 어느 경계에서 쓰는지에 따라 검사 여부가 달라집니다. 사용자 입력을 믿는 것과 이미 세운 불변식을 이용하는 것은 다릅니다.
+
+변형 순서가 같으면 두 속성 인덱스 배열의 공통 앞부분을 지나갑니다. 첫 번째 다른 인덱스에서 순서를 정하고, 같으면 선언 개수와 이름으로 내려갑니다.
+
+```ts
+// =======================
+// 예제 8.10: 속성, 선언 개수, 이름으로 동률을 해소 (packages/tailwindcss/src/compile.ts 97~117행)
+// =======================
+    let offset = 0
+    while (
+      offset < aSorting.properties.order.length &&
+      offset < zSorting.properties.order.length &&
+      aSorting.properties.order[offset] === zSorting.properties.order[offset]
+    ) {
+      offset += 1
+    }
+
+    return (
+      // Sort by lowest property index first
+      (aSorting.properties.order[offset] ?? Infinity) -
+        (zSorting.properties.order[offset] ?? Infinity) ||
+      // Sort by most properties first, then by least properties
+      zSorting.properties.count - aSorting.properties.count ||
+      // Sort alphabetically
+      compare(aSorting.candidate, zSorting.candidate)
+    )
+  })
+
+  return {
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/compile.ts#L97-L117)
+
+속성 목록이 먼저 끝나면 해당 위치를 `Infinity`로 취급합니다. 단순히 첫 속성 하나만 비교하는 것이 아니라 공유한 앞부분 다음의 차이를 찾는 구조입니다. 여러 속성을 만드는 유틸리티를 하나의 대표 속성으로만 줄이지 않습니다. 서로 겹치는 규칙의 차이를 조금 더 구체적으로 반영할 수 있습니다.
+
+속성 순서까지 같으면 선언이 많은 규칙을 먼저 둡니다. 여러 선언을 가진 사용자 정의 유틸리티와 더 좁은 유틸리티가 같은 종류의 속성을 다루는 상황을 생각할 수 있습니다. 다만 '큰 클래스는 항상 앞'이라는 일반 규칙으로 확대해서는 안 됩니다. 선언 개수는 변형과 속성 순서가 동률일 때만 사용되는 후순위 기준입니다.
+
+마지막은 후보 이름의 비교입니다. 앞의 의미 기반 기준들이 모두 같아도 결과가 입력 순서에 따라 바뀌지 않도록 끝 기준을 둡니다. 이 기준 덕분에 파일을 읽는 순서나 집합에 넣는 순서가 달라도 같은 후보 집합은 같은 결과 순서로 모일 수 있습니다. 결정성은 정렬 함수 하나의 존재가 아니라 동률을 어떻게 끝까지 처리하는지에 달려 있습니다.
+
+## 이름 비교도 숫자를 의식합니다
+
+마지막의 `compare`는 단순한 `a < b`가 아닙니다. 두 이름에서 같은 위치에 숫자 구간이 나오면 그 구간을 숫자로 비교합니다. `p-2`와 `p-10`을 문자만 비교했을 때의 순서와 다를 수 있습니다.
+
+```ts
+// =======================
+// 예제 8.11: 숫자 구간의 값을 먼저 비교 (packages/tailwindcss/src/utils/compare.ts 32~47행)
+// =======================
+      let aNumber = a.slice(aStart, aEnd)
+      let zNumber = z.slice(zStart, zEnd)
+
+      let diff = Number(aNumber) - Number(zNumber)
+      if (diff) return diff
+
+      // Fallback case if numbers are the same but the string representation
+      // is not. Fallback to string sorting. E.g.: `0123` vs `123`
+      if (aNumber < zNumber) return -1
+      if (aNumber > zNumber) return 1
+
+      // Continue with the next character otherwise short strings will appear
+      // after long ones when containing numbers. E.g.:
+      // - bg-red-500/70
+      // - bg-red-500
+      continue
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/compare.ts#L32-L47)
+
+숫자 값이 같지만 표기가 다르면 문자열로 동률을 풀고, 계속 같은 경우에는 다음 문자로 진행합니다. 숫자 구간을 만났다는 이유로 나머지 이름을 비교하지 않으면 `bg-red-500`과 수정자가 붙은 이름의 관계가 불안정해질 수 있습니다. 주석은 짧은 이름과 긴 이름의 사례를 들어 그 이유를 설명합니다.
+
+이 함수도 후보의 의미를 다시 해석하는 것은 아닙니다. 이미 정렬의 마지막 기준까지 내려온 이름들을 재현 가능한 방식으로 비교합니다. 숫자 구간의 크기를 반영하지만 테마의 실제 색이나 간격 값을 조회하지 않습니다. 이름 비교와 값 비교를 구별해야 정렬이 왜 이렇게 나왔는지 설명할 수 있습니다.
+
+이 단계의 테스트는 같은 속성과 선언 개수를 가진 숫자 이름들을 사용합니다. 입력 배열을 뒤집어도 결과가 같고, 숫자 부분이 예상 순서로 배치되는지 확인합니다. 앞선 변형이나 속성 기준이 먼저 차이를 만들면 이름 비교 자체를 검증하지 못하므로 입력을 작게 고르는 것이 중요합니다.
+
+## 정렬된 AST를 넣을 자리는 이미 정해져 있습니다
+
+`compileCandidates`가 규칙을 반환하면 빌더는 그 결과를 처음 기억해 둔 유틸리티 위치에 넣습니다. `@tailwind utilities`는 준비 단계에서 자식을 바로 출력하는 context 노드로 바뀌어 있으므로, 새 규칙은 그 자리에 들어갈 수 있습니다.
+
+이 설계는 CSS 문자열 맨 끝에 생성 결과를 붙이는 것과 다릅니다. 사용자 스타일시트 안의 레이어나 다른 규칙과의 위치 관계를 보존할 수 있습니다. 의미를 만드는 단계가 출력 위치를 새로 추측하지 않도록, 입력을 읽을 때부터 위치 노드를 기억해 둔 것입니다. 1장에서 보았던 `utilitiesNode`가 이제 실제 결과를 받습니다.
+
+그다음 `optimizeAst`는 내부 정보와 사용하지 않는 항목을 정리합니다. 테마 사용 추적, 키프레임 유지, 내부 정렬 선언 제거처럼 출력에 필요한 형태로 바꾸는 작업이 여기와 연결됩니다. 정렬이 끝났다고 곧바로 모든 노드를 그대로 문자열로 내보내는 것은 아닙니다. 생성과 정리와 직렬화는 서로 다른 단계입니다.
+
+`toCss`는 남은 트리를 일정한 형식으로 출력합니다. 이 코어 경로에서는 중첩 규칙도 AST의 구조대로 문자열에 나타날 수 있습니다. 선언 비교 테스트가 최종 CSS 전체의 동등성을 뜻하지 않는 이유가 여기에 있습니다. 같은 값이 있어도 선택자, 조건, 레이어와 위치가 다르면 다른 스타일시트입니다.
+
+
+
+```ts
+// =======================
+// 예제 8.12: 직접 선언이 있는 규칙에서는 안쪽 중첩을 남길 수 있습니다 (packages/tailwindcss/src/ast.ts 1020~1058행)
+// =======================
+
+          // Once we hit a rule that has at least one declaration, then we can
+          // stop handling the nested selectors.
+          //
+          // This ensures that browser devtools can at least show _something_
+          // for a given rule. This also means that we can leverage CSS nesting
+          // which is better for gzip results due to increased repetition.
+          //
+          // E.g.:
+          //
+          // ```css
+          // .a {
+          //   &[b] {
+          //     color: red;
+          //     &:hover {
+          //       color: blue;
+          //     }
+          //   }
+          // }
+          // ```
+          //
+          // ↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓
+          //
+          // ```css
+          // .a[b] {          /* ← flattened */
+          //   color: red;    /* ← saw a declaration, therefore */
+          //   &:hover {      /* ← we keep this nested syntax */
+          //     color: blue;
+          //   }
+          // }
+          // ```
+          if (node.nodes.some((child) => child.kind === 'declaration')) {
+            // Emitting each child instead of the node itself because we do want
+            // to flatten the current node and its selector that is already
+            // pushed to the stack.
+            for (let child of node.nodes) emit(child)
+            return WalkAction.Skip
+          }
+          break
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/ast.ts#L1020-L1058)
+
+원본은 선택자를 이어 붙여 평탄화하는 경로를 가지면서도, 직접 선언이 있는 규칙에서는 안쪽 중첩을 보존할 수 있습니다. 주석은 브라우저 개발자 도구에서 규칙을 확인할 수 있게 하는 목적과 반복되는 표기의 압축 효과를 설명합니다. 따라서 생성 직후의 트리를 그대로 출력한다고도, 모든 중첩을 항상 평탄화한다고도 설명할 수 없습니다. 최적화가 선택자와 선언의 배치를 함께 보고 최종 모양을 정합니다.
+
+## 노드 수가 같으면 언제 이전 출력을 쓸까요
+
+빌더는 새로운 후보를 받아도 출력이 달라지지 않으면 이전 결과를 재사용하려고 합니다. 후보를 컴파일한 뒤 규칙 수를 확인하는 분기에는 중요한 가정이 주석으로 적혀 있습니다.
+
+```ts
+// =======================
+// 예제 8.13: 추가만 한다는 계약 아래에서 출력 재사용 (packages/tailwindcss/src/index.ts 801~814행)
+// =======================
+      // CSS. This currently assumes that we only add new ast nodes and never
+      // remove any.
+      if (!didAddExternalVariable && previousAstNodeCount === newNodes.length) {
+        compiled ??= optimizeAst(ast, designSystem, opts.polyfills)
+        return compiled
+      }
+
+      previousAstNodeCount = newNodes.length
+
+      utilitiesNode.nodes = newNodes
+
+      compiled = optimizeAst(ast, designSystem, opts.polyfills)
+      return compiled
+    },
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/index.ts#L801-L814)
+
+새 노드 수가 이전과 같고 외부 변수 사용도 새로 추가되지 않았다면 기존 최적화 결과를 반환합니다. 이것은 아무 AST 두 개의 동등성을 노드 수로 판정해도 된다는 일반 규칙이 아닙니다. 후보와 AST를 추가만 하고 제거하지 않는다는 빌더의 계약 아래에서 사용되는 빠른 판단입니다. 환경을 바꾸지 않는다는 수명 조건도 함께 필요합니다.
+
+같은 수의 노드라도 내용이 바뀔 수 있는 일반 편집기에서 이 방법을 쓰면 틀립니다. 하지만 이 경로는 새 후보가 유효한 규칙을 추가했는지 확인하는 상황입니다. 주석이 가정을 명시하는 이유는 최적화의 안전 범위가 그 계약에 달려 있기 때문입니다. 빠른 경로를 옮겨 쓸 때 조건도 함께 옮겨야 합니다.
+
+외부 CSS 변수 사용은 예외입니다. 새 클래스 규칙이 없어도 테마 변수의 유지 여부가 달라질 수 있으므로 `didAddExternalVariable`이 있으면 재최적화합니다. 규칙 수만 세면 이런 출력 변화를 놓칩니다. 서로 다른 종류의 변경을 별도의 신호로 기록한 결정이 최종 캐시의 정확성을 지킵니다.
+
+무효 후보를 여러 번 넣는 경우에는 최초의 실패 결과가 디자인 시스템에 기억됩니다. 이후 호출은 그 이름을 다시 생성하려고 하지 않을 수 있습니다. 그러나 다른 테마나 다른 사용자 유틸리티를 가진 새 빌더에서는 같은 이름이 유효할 수 있습니다. 실패 캐시는 환경에 묶여 있으며 전역적인 '금지 클래스 목록'으로 읽으면 안 됩니다.
+
+## 정렬 검증은 같은 입력 집합을 비교합니다
+
+`08-compile-output/reading-output.test.ts`는 실제 패키지에 같은 후보 집합을 서로 다른 순서로 넣고 전체 CSS를 비교합니다. 선택자와 조건을 포함한 결과가 같아야 입력 순서 독립성을 확인할 수 있습니다. 선언 값만 정렬해서 비교하면 규칙 순서가 뒤집혀도 테스트가 통과할 수 있으므로 이 주장에는 충분하지 않습니다.
+
+다른 테스트는 정적 유틸리티와 중요 표시 후보를 함께 생성해 선언 객체가 서로 오염되지 않는지 확인합니다. 숫자 이름의 동률 해소, 내부 정렬 속성 제거, 빈 후보 추가 시 기존 결과 유지도 각각 검증합니다. 하나의 큰 비교에 모든 정책을 묻기보다 어떤 분기가 막는 실패인지에 맞춰 관찰을 나눕니다.
+
+미니 컴파일러의 `sort.ts`는 속성 인덱스를 모으고 비교 기준을 차례로 적용하는 과정을 손으로 따라가기 좋습니다. 작은 후보 목록을 뒤집어도 순서가 같은지 확인한 뒤 원본의 배열과 비트 집합으로 돌아옵니다. 여기에서 중요한 것은 작은 구현의 순서를 원본 정책으로 외우는 것이 아니라, 원본의 각 기준이 어떤 정보를 사용하고 어떤 동률을 남기는지 읽는 것입니다.
+
+## 정리하면
+
+- 후보와 생성 규칙은 일대일이 아니므로 AST 노드마다 정렬 정보를 붙입니다.
+- 파싱 실패와 값·변형 적용 실패를 구별하고, 환경 안에서 무효 후보도 기억합니다.
+- 출력 순서는 변형 비트 집합, 속성 순서 목록, 선언 개수, 후보 이름을 차례로 비교합니다.
+- 내부 정렬 힌트는 생성과 정렬에 쓰인 뒤 최종 CSS에서 제거됩니다.
+- 출력 캐시는 추가만 하는 빌더의 계약과 변수 사용 변화 신호에 기대어 동작합니다.
+
+제가 이 정렬 코드에서 배운 것은 결정적인 결과를 만들려면 마지막 동률까지 설명할 수 있어야 한다는 점입니다. 파일을 먼저 읽은 순서나 배열에 먼저 들어온 순서가 빈자리를 채우게 두면 실행 환경에 따라 결과가 흔들릴 수 있습니다. 원본은 어떤 의미를 먼저 비교하고 어디에서 이름 비교로 끝낼지를 코드로 적어 두었습니다.
+
+다음 장에서는 사용자가 CSS 안에서 새 유틸리티와 변형을 정의하거나 기존 유틸리티를 펼칠 때를 읽습니다. 지금까지의 생성 파이프라인을 재사용하면서도, 명시적인 요청에는 왜 더 엄격하게 오류를 보고하는지 확인하겠습니다.

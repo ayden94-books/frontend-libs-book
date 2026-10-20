@@ -1,169 +1,509 @@
-# 4장. 후보 문자열을 의미 있는 조각으로 나누기
+# 4장. 콜론 세 개를 같은 콜론으로 읽지 않기
 
-## 이 장의 질문
+`hover:[&:nth-child(2)]:[color:rgb(1,2,3)]`를 콜론으로 나누면 몇 조각이 나올까요? 저는 처음 후보 파서를 읽으며 먼저 `split(':')`을 떠올렸습니다. 그런데 그 방법은 변형을 나누는 콜론뿐 아니라 가상 클래스의 콜론, 임의 속성의 콜론도 모두 잘라 버립니다. 문자열이 길어서 어려운 것이 아니라, 같은 문자가 서로 다른 문맥에 있기 때문에 어려운 것입니다.
 
-`hover:md:bg-red-500/50`에서 콜론, 하이픈, 슬래시는 각각 무엇을 나누는가. 값 안에도 같은 문자가 들어갈 때 잘못 자르지 않으려면 어떤 정보가 필요한가. 이 장에서는 후보 문자열을 구조화한 객체로 바꾸고, 문법 해석과 유틸리티 생성이 서로 다른 실패 단계를 갖는 이유를 이해한다.
+앞 장의 스캐너는 이 전체 구간을 후보로 넘길 수 있습니다. 이제 `candidate.ts`는 그 문자열의 구조를 읽어야 합니다. 어느 부분이 변형이고, 어떤 루트가 등록되어 있으며, 나머지가 이름 붙은 값인지 임의 값인지 판단합니다. 다만 이 단계에서도 모든 뜻을 한 번에 확정하지 않습니다. 값의 의미는 뒤의 유틸리티 생성 함수가 알아야 하므로, 아직 남아 있는 가능성을 자료에 보존합니다.
 
-앞 장의 스캐너는 문자열 구간을 찾아 주었다. 이제 구간 전체가 후보라는 가정 아래 내부를 읽는다. 두 작업 모두 문자를 순회하므로 비슷해 보이지만 목적이 다르다. 스캐너는 원문에서 시작과 끝을 찾고, 후보 파서는 이미 잘린 원문에서 변형과 루트와 값을 나눈다.
+## 먼저 밖에 있는 구분자만 찾습니다
 
-## 처음부터 선언을 만들지 않는다
-
-`bg-red-500`을 보자. `bg`를 보고 `background-color`를 정하고 `red-500`을 테마에서 찾을 수 있다. 그런데 `hover:bg-red-500/50!`이 되면 상태, 투명도, 중요 표시가 추가된다. 각 조합마다 별도 문자열 패턴을 만들면 규칙이 빠르게 늘어난다.
-
-대신 공통 부분을 먼저 분리한다. 변형 목록은 어떤 조건으로 감쌀지를 나타낸다. 중요 표시는 선언의 `important` 필드가 될 정보다. 기본 유틸리티는 정적 이름인지 값이 필요한 이름인지 분류한다. 슬래시 뒤의 수정자는 기본 값과 별도로 저장한다. 유틸리티 생성 함수는 그중 자신이 이해하는 정보만 사용한다.
-
-이 중간 객체가 있으면 디버깅도 달라진다. 색이 틀렸을 때 문자열 분할이 잘못됐는지 테마 조회가 잘못됐는지 따로 볼 수 있다. `hover`가 빠졌을 때 변형 파싱이 실패했는지 변형 적용이 실패했는지 나눌 수 있다. 결과 CSS만 보고 모든 원인을 추측할 필요가 없다.
-
-## 세 종류의 후보
-
-원본의 [`candidate.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L161-L226)는 후보를 임의 속성, 정적 유틸리티, 함수형 유틸리티로 나눈다. 정적 유틸리티는 `flex`처럼 추가 값이 없어도 생성할 수 있는 이름이다. 함수형 유틸리티는 `bg-red-500`처럼 루트와 값의 관계를 해석해야 한다. 임의 속성은 `[color:red]`처럼 속성과 값을 사용자가 직접 적는다.
-
-이 분류는 이름 안에 하이픈이 있느냐로 결정하지 않는다. `items-center`는 실습에서 정적 유틸리티다. 하이픈이 여러 개 있어도 등록된 이름 전체가 정확히 맞으면 추가 값으로 나누지 않는다. 반대로 `p-4`는 등록된 `p` 루트에 값 `4`가 붙은 함수형 유틸리티다.
-
-이름을 분해할 때 등록 목록이 필요한 이유가 여기 있다. 하이픈만으로 어느 부분이 루트인지 알 수 없다. `bg-red-500`을 `bg`와 `red-500`으로 볼 수도 있고 `bg-red`와 `500`으로 볼 수도 있다. 실제 등록된 루트가 무엇인지 확인해야 한다.
-
-실습의 `UtilityNames`는 정적 이름 집합과 함수형 루트 집합을 가진다. 후보 파서가 유틸리티 생성 함수를 호출할 필요는 없지만, 어떤 종류의 이름이 존재하는지는 알아야 한다. 이는 스캐너에는 주지 않았던 정보다. 어휘적 발견에서 환경을 사용하는 해석으로 한 단계 넘어온 것이다.
-
-## 최상위 구분자만 자른다
-
-`hover:[&:nth-child(2)]:[color:rgb(1,2,3)]`를 일반적인 `split(':')`로 나누면 변형 선택자와 임의 속성 안의 콜론까지 잘린다. 이 문제는 CSS 파서에서 문자열 안의 세미콜론을 구별했던 문제와 닮았다. 문자열과 괄호 안의 구분자는 바깥 구분자와 다르게 처리해야 한다.
-
-실습의 `segment`는 문자열을 순회하면서 괄호와 따옴표를 추적한다. 스택이 비어 있고 문자열 밖일 때만 지정한 구분자로 나눈다. 잘못된 괄호나 닫히지 않은 문자열은 `null`로 반환한다. 후보 파서는 이 실패를 전달받아 후보 전체를 거절한다.
-
-원본의 [`utils/segment.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/segment.ts#L11-L101)도 최상위 구분자를 찾는 작은 상태 기계다. 원본은 공유 `Uint8Array`를 괄호 스택 저장 공간으로 사용한다. 주석은 함수가 동기식이고 재귀적으로 호출되지 않는 단일 스레드 환경이라는 전제 때문에 공유 버퍼를 사용할 수 있다고 설명한다.
-
-실습은 호출마다 새 배열을 만든다. 짧은 코드를 읽는 독자에게 공유 버퍼의 수명까지 요구하지 않으려는 선택이다. 또한 실습은 불균형 입력에서 명시적으로 실패하지만 원본 `segment` 자체를 모든 문법 오류를 검증하는 함수로 읽어서는 안 된다. 원본은 분할 이후 다른 검사와 결합해서 후보의 유효성을 판단한다.
-
-즉 원본의 보조 함수를 그대로 복사하지 않는다고 전체 설계가 달라지는 것은 아니다. 유지하려는 계약은 내부 구분자를 바깥 구분자로 오인하지 않는 것이다. 입력 오류를 어느 단계에서 거절하는지는 작은 구현에서 조금 다르게 배치할 수 있다.
-
-## 변형을 먼저 떼어 낸다
-
-후보를 최상위 콜론으로 나누면 마지막 조각이 기본 유틸리티이고 앞의 조각들이 변형이다. `hover:md:bg-red-500/50`이라면 `hover`, `md`가 변형이며 마지막 조각을 배경색 유틸리티로 해석한다.
-
-`labs/04-tailwindcss/compiler/candidate.ts`의 실제 처리다.
+원본은 구분자가 여러 의미로 쓰이는 문제를 `utils/segment.ts`에 모아 두었습니다. 이 함수는 지정한 문자를 찾되 괄호나 문자열 안의 구분자는 건너뜁니다. 후보 파서만을 위한 특별한 정규식이 아니라, 여러 구문에서 사용할 수 있는 작은 도구입니다.
 
 ```ts
-  const parts = segment(raw, ':')
-  if (!parts || parts.some((part) => part === '')) {
-    return null
-  }
-  let base = parts.pop() ?? ''
-  const variants = parts.reverse()
+// =======================
+// 예제 4.1: 최상위 구분자에서만 문자열을 나누기 (packages/tailwindcss/src/utils/segment.ts 29~46행)
+// =======================
+export function segment(input: string, separator: string) {
+  // SAFETY: We can use an index into a shared buffer because this function is
+  // synchronous, non-recursive, and runs in a single-threaded environment.
+  let stackPos = 0
+  let parts: string[] = []
+  let lastPos = 0
+  let len = input.length
+
+  let separatorCode = separator.charCodeAt(0)
+
+  for (let idx = 0; idx < len; idx++) {
+    let char = input.charCodeAt(idx)
+
+    if (stackPos === 0 && char === separatorCode) {
+      parts.push(input.slice(lastPos, idx))
+      lastPos = idx + 1
+      continue
+    }
 ```
 
-왜 변형 순서를 뒤집는가. 생성 과정은 먼저 기본 선언을 만든 뒤 변형으로 감싸는 방식이기 때문이다. 오른쪽의 `md`를 먼저 적용하고 왼쪽의 `hover`를 나중에 적용하면 왼쪽에 적은 변형이 바깥쪽 구조가 된다. 순서가 실제 선택자의 의미를 바꿀 수 있으므로 목록을 집합처럼 취급하면 안 된다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/segment.ts#L29-L46)
 
-원본의 [`parseCandidate`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L314-L346)도 변형을 뒤에서 앞으로 파싱한다. [`candidate.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.test.ts#L118-L146)의 누적 변형 사례는 결과 배열에 `hover`가 먼저, `focus`가 나중에 들어가는 것을 보여 준다.
+`stackPos === 0`이 핵심입니다. 지금 어떤 괄호 안에도 들어 있지 않을 때만 분리합니다. `[&:nth-child(2)]`를 읽는 동안에는 바깥 대괄호가 스택에 있으므로 안쪽 콜론을 그대로 둡니다. 대괄호를 빠져나온 뒤의 콜론은 다시 변형 구분자가 될 수 있습니다. 문자 자체가 아니라 상태와 문자를 함께 보고 뜻을 정합니다.
 
-실습과 원본은 변형의 유효성을 검사하는 위치가 다르다. 원본 후보 파서는 디자인 시스템의 `parseVariant`를 호출하고 모르는 변형이 있으면 후보를 만들지 않는다. 실습 후보 객체는 뒤집은 문자열 목록을 저장하고 `DesignSystem.compileCandidate`에서 `parseVariant`를 호출한다. 최종 CSS 생성 전에 거절한다는 계약은 같지만 중간 객체의 타입은 다르다.
+`lastPos`는 아직 결과로 내보내지 않은 조각의 시작입니다. 구분자를 만났을 때 그 앞까지 잘라 넣고 시작 위치를 다음 문자로 옮깁니다. 마지막에는 남은 구간을 한 번 더 넣습니다. 그래서 구분자가 없는 문자열도 조각 하나가 되고, 빈 문자열도 빈 조각 하나가 됩니다. 나중에 후보 파서가 `pop()`의 존재를 믿는 근거가 이 계약입니다.
 
-이 차이를 알면 후보 파서 단위 테스트와 컴파일러 테스트가 서로 다른 결과를 가질 수 있다는 점이 자연스럽다. 실습에서 `unknown:flex`를 구조적으로 분해할 수 있더라도 컴파일 단계에서 변형을 찾지 못하면 출력하지 않는다. 파싱 성공을 곧 CSS 생성 성공이라고 부르면 안 된다.
+이 함수는 구분을 담당하지 전체 문법의 적합성을 모두 판정하지는 않습니다. 결과 조각이 비어 있는지, 등록된 변형인지, 값이 허용되는지는 호출자가 다시 확인합니다. 문자열을 나눌 수 있다는 성공과 유효한 후보라는 성공을 같은 것으로 취급하면 안 됩니다. 좁은 도구는 좁은 질문에 정확하게 답해야 재사용할 수 있습니다.
 
-## 중요 표시는 값의 일부가 아니다
+## 괄호 깊이만 세면 부족합니다
 
-기본 유틸리티의 마지막 `!`는 중요 표시를 나타낸다. 원본은 `flex!`를 처리하고 이전 형태인 `!flex`도 처리한다. [`candidate.ts`의 해당 분기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L348-L363)를 읽으면 뒤쪽 표시를 우선 보고 앞쪽 표시를 그다음에 확인한다.
-
-이 정보를 별도 boolean으로 저장하면 유틸리티 생성 함수가 이름 끝의 느낌표를 해석할 필요가 없다. `flex`의 생성 함수는 항상 같은 선언을 만들고, 공통 컴파일 단계가 선언의 `important`를 설정한다. 여러 유틸리티에 동일한 파싱 코드를 반복하지 않는다.
-
-중요 표시는 선택자의 특이성(specificity)을 높이는 계산과 같은 개념이 아니다. 실습은 선택자에 ID를 추가하거나 중복 클래스를 만들지 않는다. 선언 출력에서 `!important`를 붙인다. 원본 주석의 표현을 읽을 때도 실제 코드가 어떤 필드를 바꾸는지 확인하는 편이 정확하다.
-
-`!flex!`처럼 두 위치에 표시를 붙인 입력을 실습은 거절한다. 하나를 제거한 뒤에도 남은 표시가 등록 이름에 맞지 않기 때문이다. 이런 경계 입력을 테스트하면 파서가 “중요해 보이는 이름”을 지나치게 관대하게 정리하지 않는지 확인할 수 있다.
-
-## 음수는 모든 유틸리티에 적용할 수 없다
-
-실습 후보는 앞의 하이픈을 `negative`로 분리한다. `-m-4`는 루트 `m`, 값 `4`, 음수 표시를 가진다. 그러나 `-p-4`를 문법적으로 분해할 수 있다고 해서 음수 패딩을 생성해서는 안 된다. 어떤 유틸리티가 음수를 지원하는지는 생성 함수의 정책이다.
-
-원본은 표현 방식이 다르다. 음수를 지원하는 유틸리티가 `-m` 같은 루트로 별도 등록될 수 있다. [`utilities.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utilities.ts#L447-L451)의 음수 등록 부분과 [`candidate.test.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.test.ts#L70-L91)의 음수 후보 결과를 대조하면 `negative` 필드가 원본 후보에 없는 이유를 알 수 있다.
-
-학습용 boolean은 음수라는 축을 눈에 잘 보이게 만든다. 대신 등록 목록만으로 음수 지원 여부를 확정하지 못하므로 생성 함수에서 다시 검사해야 한다. 원본과 같은 객체 모양을 만드는 것이 목적이었다면 다른 선택이 필요했을 것이다. 이 책은 작은 구조로 책임의 위치를 이해하는 것을 우선한다.
-
-음수 임의 값도 같은 경로를 따른다. `-m-[2rem]`의 값은 `2rem`이고 음수 적용은 나중에 한다. 값을 문자열 `-2rem`으로 무조건 붙이지 않는 이유는 `var(--space)` 같은 표현식도 값이 될 수 있기 때문이다. 값 전체를 부호 반전하는 `calc` 방식은 6장에서 다시 다룬다.
-
-## 정적 이름을 먼저 확인한다
-
-중요 표시를 제거한 기본 이름이 정적 유틸리티 목록에 정확히 있으면 정적 후보를 만든다. `items-center`를 하이픈으로 분할하기 전에 확인하는 이유다. 정적인 이름에는 추가 값이나 수정자가 필요 없으므로 결과 객체도 작다.
-
-원본의 [`정적 후보 분기`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L365-L378)는 이름이 대괄호를 포함하지 않는 조건도 검사한다. 원본 함수는 생성기(generator)이므로 정적 후보를 `yield`한 뒤 다른 가능한 해석을 이어 볼 수 있다. 실습은 일치한 해석 하나를 즉시 반환한다.
-
-이 차이는 등록된 이름 공간이 겹치는 경우 중요해진다. 원본은 여러 해석을 생성하고 컴파일 단계에서 해당 등록 함수들을 검토할 수 있다. 실습은 가장 단순한 결정 규칙을 사용한다. 따라서 사용자 정의 유틸리티와 내장 이름의 조합을 원본의 다중 등록 모델과 완전히 같다고 볼 수 없다.
-
-## 슬래시는 수정자지만 의미는 아직 모른다
-
-정적 이름이 아니라면 최상위 슬래시로 기본 부분과 수정자를 나눈다. `bg-red-500/50`에서는 `50`을 이름 있는 수정자로 저장한다. 이 시점에 반드시 투명도라고 확정하지 않는다. 어떤 종류의 유틸리티인지에 따라 수정자의 의미가 다를 수 있기 때문이다.
-
-원본은 `w-1/2` 같은 분수도 고려한다. [`candidate.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L590-L622)는 이름 있는 값에 분수 후보를 별도로 보관한다. 슬래시 하나를 보고 모든 유틸리티에서 같은 의미라고 해석하면 이런 문법을 표현하기 어렵다.
-
-실습은 분수 크기를 지원하지 않는다. 모든 함수형 후보의 슬래시 뒤를 수정자로 보관하고, 색 유틸리티만 그것을 투명도로 사용한다. 간격 유틸리티는 수정자가 있으면 거절한다. `p-4/50`을 패딩 절반으로 해석하거나 그대로 잘라 버리지 않는 것이다.
-
-수정자 자체도 이름 있는 값 또는 임의 값일 수 있다. `/50`과 `/[50%]`는 같은 철자가 아니지만 색 생성 단계에서 비슷한 비율로 연결될 수 있다. 수정자를 숫자 하나로만 저장하면 CSS 변수나 다른 표현식을 담을 수 없다. 원본은 괄호를 이용한 CSS 변수 축약도 지원하지만 실습은 대괄호와 이름 있는 형태만 사용한다.
-
-슬래시가 두 번 이상 나타나는 입력은 실습에서 거절한다. 임의 값 안의 슬래시는 `segment`가 보존하므로 여기서 세는 것은 최상위 슬래시다. `url(...)` 안의 경로 구분자를 수정자 경계로 오인하지 않는다는 의미다.
-
-## 임의 속성은 등록 루트 없이 선언을 만든다
-
-기본 부분이 대괄호로 시작하고 끝나면 `[property:value]` 형태인지 검사한다. 속성 이름과 값이 모두 있어야 하며, 속성 이름은 작은 구현이 허용하는 문자 범위를 따른다. `color` 같은 일반 속성과 `--brand` 같은 사용자 정의 속성을 받을 수 있다.
-
-여기서는 테마에서 루트를 찾지 않는다. 사용자가 CSS 속성을 직접 지정했기 때문이다. 하지만 빈 값이나 구조를 깨뜨리는 구분자가 있는 값은 거절한다. `isValidValue`는 공백뿐인 값, 최상위 세미콜론, 보간처럼 보이는 입력, 중괄호를 제한한다.
-
-이 검사가 CSS 보안 필터라는 뜻은 아니다. 모든 CSS 함수의 허용 여부나 URL의 의미를 검사하지 않는다. 이 실습은 신뢰하는 작성자의 CSS를 변환하는 학습용 컴파일러다. 구문이 트리를 깨뜨리지 않게 제한하는 것과 임의의 외부 CSS를 안전한 정책으로 정화하는 것은 다른 문제다.
-
-원본의 [`임의 속성 분기`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L407-L453)는 속성의 시작 문자, 콜론 위치, 값 디코딩과 유효성 검사를 수행한다. 이후 컴파일 단계는 이 후보를 직접 선언으로 만들 수 있다. 일반 유틸리티의 등록 이름을 통하지 않는 별도 후보 종류가 필요한 이유다.
-
-임의 속성에도 변형과 중요 표시를 붙일 수 있다. 이 기능을 위해 변형 로직을 임의 속성 파서 안에 복제할 필요는 없다. 공통 필드와 공통 컴파일 단계를 사용하면 기본 선언의 출처가 달라도 같은 방식으로 감쌀 수 있다.
-
-## 함수형 루트는 긴 이름부터 찾는다
-
-실습은 등록된 함수형 루트를 길이 내림차순으로 정렬한다. 기본 부분이 `root-`로 시작하는지 확인하고 뒤를 값으로 파싱한다. 이렇게 하면 여러 접두사가 겹칠 때 더 구체적인 루트를 먼저 선택할 수 있다.
-
-원본의 [`findRoots`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L858-L899)는 전체 이름에서 시작해 마지막 하이픈 뒤를 차례로 떼어 내며 등록된 루트를 찾는다. 생성기이므로 가능한 루트를 여러 개 내보낼 수 있다. 실제 유틸리티가 하나의 이름 아래 여러 생성 함수를 가질 수 있다는 구조와 맞물린다.
-
-임의 값 형태는 루트 경계를 더 직접적으로 알 수 있다. `bg-[#123456]`에서 `-[` 앞이 루트다. 원본은 이런 형태와 괄호를 사용한 CSS 변수 축약을 별도로 처리한다. 실습은 일반적인 접두사 탐색 이후 값 파서가 대괄호를 판별하므로 분기 수가 적다.
-
-루트 탐색에 실패한 후보를 적당한 임의 속성으로 추측해서 만들지 않는다. `unknown-4`를 알 수 없는 CSS 속성으로 출력하면 오타가 스타일시트에 남는다. 등록 이름 기반 언어라는 계약을 지키려면 모르는 루트는 아무 규칙도 만들지 않아야 한다.
-
-## 임의 값의 밑줄을 해석하는 단계
-
-HTML의 클래스 이름에는 공백이 토큰 구분자로 사용된다. 임의 값에서 필요한 공백을 이름 안에 표현하려고 밑줄을 쓰는 문법이 있다. 실습의 `decodeArbitrary`는 이스케이프되지 않은 밑줄을 공백으로 바꾸고 `\_`는 밑줄로 남긴다.
-
-`labs/04-tailwindcss/compiler/segment.ts`의 구현이다.
+괄호 처리는 세 종류의 여는 문자를 각각 대응하는 닫는 문자로 바꿔 스택에 넣습니다. 스택의 원소는 '안쪽이다'라는 불리언이 아니라 지금 기다리는 문자입니다.
 
 ```ts
-export function decodeArbitrary(input: string): string {
-  return input.replace(/\\_|_/g, (match) => match === '\\_' ? '_' : ' ')
+// =======================
+// 예제 4.2: 괄호의 종류와 깊이를 함께 기억 (packages/tailwindcss/src/utils/segment.ts 72~96행)
+// =======================
+      case OPEN_PAREN:
+        closingBracketStack[stackPos] = CLOSE_PAREN
+        stackPos++
+        break
+      case OPEN_BRACKET:
+        closingBracketStack[stackPos] = CLOSE_BRACKET
+        stackPos++
+        break
+      case OPEN_CURLY:
+        closingBracketStack[stackPos] = CLOSE_CURLY
+        stackPos++
+        break
+      case CLOSE_BRACKET:
+      case CLOSE_CURLY:
+      case CLOSE_PAREN:
+        if (stackPos > 0 && char === closingBracketStack[stackPos - 1]) {
+          // SAFETY: The buffer does not need to be mutated because the stack is
+          // only ever read from or written to its current position. Its current
+          // position is only ever incremented after writing to it. Meaning that
+          // the buffer can be dirty for the next use and still be correct since
+          // reading/writing always starts at position `0`.
+          stackPos--
+        }
+        break
+    }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/segment.ts#L72-L96)
+
+여는 괄호를 만나면 현재 위치에 닫는 문자를 쓰고 깊이를 늘립니다. 닫는 문자가 마지막으로 기다리던 문자와 맞으면 깊이를 줄입니다. 따라서 안쪽 함수의 괄호를 닫았다고 바깥 대괄호까지 닫힌 것으로 보지 않습니다. `[calc(...)]`처럼 종류가 섞인 입력을 읽으려면 이 구별이 필요합니다.
+
+원본의 버퍼는 함수 바깥에 있는 `Uint8Array(256)`입니다. 호출마다 새 배열을 만들지 않으려는 선택인데, 바로 위 주석은 안전하게 공유할 수 있는 이유를 적어 둡니다. 함수가 동기적이고, 재귀적으로 자신을 부르지 않으며, 단일 스레드 환경에서 실행된다는 조건입니다. 공유 버퍼라는 최적화만 베끼고 이 전제를 빼면 다른 맥락에서는 틀릴 수 있습니다.
+
+스택을 줄일 때 이전 값을 지우지 않는 것도 주석으로 설명합니다. 읽거나 쓰는 위치는 언제나 현재 스택 위치이며, 새 깊이로 올라갈 때 먼저 새 값을 씁니다. 다음 호출은 `stackPos = 0`부터 시작하므로 예전 내용이 남아 있어도 사용 중인 구간을 침범하지 않습니다. 버퍼를 비우지 않아도 된다는 결론은 '어차피 괜찮다'가 아니라 접근 순서에서 나옵니다.
+
+여기서 고정 버퍼를 쓴다는 사실만으로 무제한 깊이의 모든 입력을 처리한다고 설명해서는 안 됩니다. 코드가 다루는 도구의 목적과 조건을 그대로 읽어야 합니다. 이 장에서 배울 것은 특정 크기 숫자보다, 공유 상태를 도입할 때 재진입 여부와 읽기 전에 쓰는 순서까지 근거로 남긴 방식입니다.
+
+## 문자열 안의 괄호는 스택에 넣지 않습니다
+
+괄호만 추적해도 여전히 부족합니다. `[content:'a:b']` 안의 콜론은 문자열의 일부이고, 따옴표 안에 괄호가 있어도 바깥 균형에는 영향을 주지 않아야 합니다. 원본은 문자열을 만나면 닫는 따옴표까지 내부 반복으로 소비합니다.
+
+```ts
+// =======================
+// 예제 4.3: 이스케이프와 문자열을 건너뛰는 순서 (packages/tailwindcss/src/utils/segment.ts 48~71행)
+// =======================
+    switch (char) {
+      case BACKSLASH:
+        // The next character is escaped, so we skip it.
+        idx += 1
+        break
+      // Strings should be handled as-is until the end of the string. No need to
+      // worry about balancing parens, brackets, or curlies inside a string.
+      case SINGLE_QUOTE:
+      case DOUBLE_QUOTE:
+        // Ensure we don't go out of bounds.
+        while (++idx < len) {
+          let nextChar = input.charCodeAt(idx)
+
+          // The next character is escaped, so we skip it.
+          if (nextChar === BACKSLASH) {
+            idx += 1
+            continue
+          }
+
+          if (nextChar === char) {
+            break
+          }
+        }
+        break
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/segment.ts#L48-L71)
+
+역슬래시는 다음 문자를 함께 건너뛰게 합니다. 문자열 안에서도 역슬래시 뒤 따옴표를 종료 표시로 착각하지 않도록 같은 규칙을 적용합니다. 이 순서가 없다면 값 안의 따옴표 하나 때문에 그 뒤의 콜론이나 슬래시가 갑자기 최상위 구분자로 보일 수 있습니다. 작은 어휘 규칙의 오류가 후보 전체의 구조를 바꿉니다.
+
+파서에 긴 정규식 대신 이런 순회가 등장하는 이유도 여기에 있습니다. 단순히 콜론 앞뒤 패턴을 맞추는 것이 아니라 지금 열린 여러 종류의 괄호와 문자열을 기억해야 합니다. 원본의 주석도 JavaScript 정규식의 재귀 한계를 언급하며 작은 상태 기계를 택한 이유를 설명합니다. 사용하는 도구가 표현할 수 있는 문제의 범위를 먼저 확인한 선택입니다.
+
+`segment`는 콜론뿐 아니라 슬래시, 쉼표, 공백을 나눌 때도 사용됩니다. 구분자를 매개변수로 받고 나머지 문맥 처리를 공유하기 때문입니다. 다만 호출자는 어떤 구분자를 어느 언어 층에서 사용하는지 알아야 합니다. 슬래시를 나누는 규칙을 재사용한다고 슬래시의 의미까지 공통이라는 뜻은 아닙니다. 그 의미 차이가 잠시 뒤 분수와 수정자에서 드러납니다.
+
+## prefix는 처음에 떼어 냅니다
+
+이제 `parseCandidate`의 시작으로 돌아갑니다. 함수는 제너레이터이며, 디자인 시스템을 함께 받습니다. 문자열의 모양만이 아니라 현재 등록된 문법을 알아야 한다는 뜻입니다.
+
+```ts
+// =======================
+// 예제 4.4: 최상위 변형을 나누고 접두사 계약을 확인 (packages/tailwindcss/src/candidate.ts 317~337행)
+// =======================
+export function* parseCandidate(input: string, designSystem: DesignSystem): Iterable<Candidate> {
+  // hover:focus:underline
+  // ^^^^^ ^^^^^^           -> Variants
+  //             ^^^^^^^^^  -> Base
+  let rawVariants = segment(input, ':')
+
+  // A prefix is a special variant used to prefix all utilities. When present,
+  // all utilities must start with that variant which we will then remove from
+  // the variant list so no other part of the codebase has to know about it.
+  if (designSystem.theme.prefix) {
+    if (rawVariants.length === 1) return null
+    if (rawVariants[0] !== designSystem.theme.prefix) return null
+
+    rawVariants.shift()
+  }
+
+  // Safety: At this point it is safe to use TypeScript's non-null assertion
+  // operator because even if the `input` was an empty string, splitting an
+  // empty string by `:` will always result in an array with at least one
+  // element.
+  let base = rawVariants.pop()!
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L317-L337)
+
+`theme.prefix`가 있으면 첫 조각이 그 접두사여야 합니다. 맞는 접두사를 제거한 다음에는 나머지 코드가 그것을 일반 변형처럼 다시 처리하지 않습니다. 주석은 이 제거 덕분에 다른 부분이 접두사를 알 필요가 없어진다고 설명합니다. 여러 함수에 같은 조건문을 흩뿌리기보다 입구에서 특별한 구문을 정리합니다.
+
+접두사는 아무 위치에 붙여도 되는 표식이 아닙니다. `tw`를 접두사로 정했다면 `tw:hover:flex`의 첫 조각을 확인하는 계약입니다. 같은 글자가 뒤쪽에 있다는 것만으로 충분하지 않습니다. 순서를 입구에서 확정해 두면 뒤의 변형 목록은 접두사가 제거된 순수한 적용 목록이 됩니다. 출력할 원래 이름은 별도의 `raw`에 남아 있으므로 정보를 잃지는 않습니다.
+
+`rawVariants.pop()`은 마지막 조각을 기본 유틸리티 부분으로 꺼냅니다. 앞의 콜론들이 바깥 구분자라는 사실은 `segment`가 보장했습니다. 그래서 여기에서는 괄호 안의 콜론을 다시 걱정하지 않습니다. 단계별 계약이 맞물리면 뒤의 코드는 앞에서 끝낸 판단을 반복할 필요가 없습니다.
+
+## 변형은 오른쪽부터 기록합니다
+
+변형 목록을 해석하는 반복문은 뒤에서 앞으로 이동합니다. 클래스 문자열에 보이는 순서와 배열에 담는 순서가 반대입니다.
+
+```ts
+// =======================
+// 예제 4.5: 적용할 순서로 변형을 저장 (packages/tailwindcss/src/candidate.ts 339~346행)
+// =======================
+  let parsedCandidateVariants: Variant[] = []
+
+  for (let i = rawVariants.length - 1; i >= 0; --i) {
+    let parsedVariant = designSystem.parseVariant(rawVariants[i])
+    if (parsedVariant === null) return
+
+    parsedCandidateVariants.push(parsedVariant)
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L339-L346)
+
+`hover:md:flex`라면 먼저 `md`, 다음에 `hover`를 파싱합니다. 뒤의 컴파일러는 이 배열 순서대로 기존 노드를 감쌀 수 있습니다. 안쪽 조건을 먼저 만들고 바깥 조건을 나중에 씌우는 방식입니다. 문자열의 읽기 순서와 AST를 구성하는 순서가 다르다는 점을 자료구조에서 미리 반영했습니다.
+
+어떤 변형 하나가 파싱되지 않으면 후보 전체를 끝냅니다. 알 수 없는 변형을 지우고 나머지 `flex`만 생성하면 조건부로 적용하려던 스타일이 무조건 적용되는 결과가 됩니다. 실패한 조건을 버리는 것이 안전한 축소처럼 보여도 실제로는 의미를 바꾸는 셈입니다. 원본은 부분 성공을 만들어 내지 않고 그 후보를 내보내지 않습니다.
+
+변형의 파싱 성공도 최종 적용 성공을 모두 보장하지는 않습니다. 등록된 형태로 읽었더라도 실제 노드에 적용할 수 없는 조합이 있을 수 있습니다. 그때는 `compile.ts`의 적용 경로가 다시 실패할 수 있습니다. 이 장의 반복문은 '어떤 변형인가'를 확인하고, 7장의 코드는 '이 노드에 어떻게 적용할 수 있는가'를 확인합니다.
+
+## important와 정적 이름은 따로 봅니다
+
+기본 부분에서 중요 표시를 떼어내는 코드는 짧습니다. 뒤에 붙은 `!`를 먼저 보고, 그렇지 않을 때 앞쪽의 기존 표기를 확인합니다.
+
+```ts
+// =======================
+// 예제 4.6: 중요 표시를 읽고 정적 이름을 먼저 내보내기 (packages/tailwindcss/src/candidate.ts 348~373행)
+// =======================
+  let important = false
+
+  // Candidates that end with an exclamation mark are the important version with
+  // higher specificity of the non-important candidate, e.g. `mx-4!`.
+  if (base[base.length - 1] === '!') {
+    important = true
+    base = base.slice(0, -1)
+  }
+
+  // Legacy syntax with leading `!`, e.g. `!mx-4`.
+  else if (base[0] === '!') {
+    important = true
+    base = base.slice(1)
+  }
+
+  // Check for an exact match of a static utility first as long as it does not
+  // look like an arbitrary value.
+  if (designSystem.utilities.has(base, 'static') && !base.includes('[')) {
+    yield {
+      kind: 'static',
+      root: base,
+      variants: parsedCandidateVariants,
+      important,
+      raw: input,
+    }
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L348-L373)
+
+한쪽을 읽은 다음 `else if`로 다른 쪽을 건너뜁니다. 양 끝의 표시를 모두 느슨하게 지워 주는 정규화가 아닙니다. 중요 여부는 불리언에 담고, 선택자에 써야 하는 원래 문자열은 `raw`에 보존합니다. 같은 선언을 만들더라도 어떤 클래스 이름으로 접근해야 하는지가 다르므로 원문을 잃으면 안 됩니다.
+
+정적 유틸리티는 전체 이름이 정확히 등록되어 있는지 확인합니다. `flex`와 `items-center`처럼 이름 안에 하이픈이 있다고 반드시 값이 달린 함수형 유틸리티는 아닙니다. 등록 목록에 있는 종류가 판단 기준입니다. 문자의 겉모양만으로 `items`와 `center`를 먼저 나누면 원본이 약속한 정적 이름을 놓칠 수 있습니다.
+
+그런데 이 분기의 끝은 `return`이 아니라 `yield`입니다. 정적 해석을 하나 내보냈다고 나머지 가능성을 모두 닫지 않습니다. 이 선택이 함수의 제너레이터 형태와 연결됩니다. 한 문자열에서 가능한 해석들을 내보내고, 뒤의 생성 단계가 등록된 함수들과 함께 실제 결과를 검토할 수 있습니다.
+
+우리가 보통 사용하는 클래스 대부분이 결과 하나를 만든다고 해서 내부 타입까지 하나로 줄일 수는 없습니다. 플러그인이나 사용자 정의 유틸리티가 이름 공간을 확장하면 루트와 값의 경계가 겹칠 수 있습니다. 원본은 그 가능성을 자료의 형태에 포함합니다. 흔한 입력만 보고 일반 계약을 좁히지 않는 예입니다.
+
+## 슬래시는 값을 바꾸기도 하고 분수를 만들기도 합니다
+
+다음으로 원본은 기본 유틸리티와 **수정자(modifier)**를 슬래시로 나눕니다. 여기에서도 대괄호 안의 슬래시는 바깥 구분자가 아니어야 합니다.
+
+```ts
+// =======================
+// 예제 4.7: 수정자 조각과 해석 실패를 확인 (packages/tailwindcss/src/candidate.ts 384~400행)
+// =======================
+  let [baseWithoutModifier, modifierSegment = null, additionalModifier] = segment(base, '/')
+
+  // If there's more than one modifier, the utility is invalid.
+  //
+  // E.g.:
+  //
+  // - `bg-red-500/50/50`
+  if (additionalModifier) return
+
+  let parsedModifier = modifierSegment === null ? null : parseModifier(modifierSegment)
+
+  // Empty arbitrary values are invalid. E.g.: `[color:red]/[]` or `[color:red]/()`.
+  //                                                        ^^                  ^^
+  //                                           `bg-[#0088cc]/[]` or `bg-[#0088cc]/()`.
+  //                                                         ^^                   ^^
+  if (modifierSegment !== null && parsedModifier === null) return
+
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L384-L400)
+
+`bg-red-500/50`에서 `50`은 색의 불투명도 수정자가 될 수 있습니다. 추가 수정자가 있는 일반적인 잘못된 입력이나, 비어 있는 임의 수정자를 해석하지 못하면 후보를 내보내지 않습니다. 이름을 가능한 데까지 잘라서 정상인 것처럼 생성하면 사용자가 적은 나머지 구문을 조용히 무시하게 됩니다. 후보의 여러 부분은 최종 생성에 모두 의미 있게 쓰여야 합니다.
+
+하지만 `w-1/2`의 슬래시는 다릅니다. `1`이라는 폭에 `2`라는 불투명도를 적용하는 것이 아니라 전체가 분수 값입니다. 구문 단계에서 슬래시를 봤다는 이유만으로 수정자의 최종 의미를 확정하면 이 경우를 잃습니다. 그래서 이름 붙은 값에는 분수 후보를 별도로 저장합니다.
+
+```ts
+// =======================
+// 예제 4.8: 슬래시의 두 해석을 named value에 보존 (packages/tailwindcss/src/candidate.ts 593~607행)
+// =======================
+        // Some utilities support fractions as values, e.g. `w-1/2`. Since it's
+        // ambiguous whether the slash signals a modifier or not, we store the
+        // fraction separately in case the utility matcher is interested in it.
+        let fraction =
+          modifierSegment === null || candidate.modifier?.kind === 'arbitrary'
+            ? null
+            : `${value}/${modifierSegment}`
+
+        if (!IS_VALID_NAMED_VALUE.test(value)) continue
+
+        candidate.value = {
+          kind: 'named',
+          value,
+          fraction,
+        }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L593-L607)
+
+`value`와 `fraction`이 함께 있습니다. 유틸리티 생성 함수는 자신이 분수를 지원하는지에 따라 `fraction`을 사용할 수 있고, 색 유틸리티는 수정자를 해석할 수 있습니다. 파서가 의미를 끝까지 정하지 않은 것이 불완전해서가 아니라, 어느 유틸리티가 처리하는지 알아야 정할 수 있는 문제이기 때문입니다.
+
+이런 자료를 읽을 때 '왜 중복 문자열을 저장할까'라는 질문이 생길 수 있습니다. 여기에서는 중복을 줄이는 것보다 서로 다른 가능한 의미를 보존하는 편이 중요합니다. 뒤 단계가 원문을 다시 조립하고 슬래시를 재해석하지 않아도 됩니다. 작은 문자열 하나를 더 보관하는 비용으로 책임의 경계를 분명하게 만듭니다.
+
+## 임의 속성은 등록된 루트가 없어도 됩니다
+
+`[color:red]`는 `color`라는 유틸리티 루트의 값이 아닙니다. 사용자가 속성과 값을 직접 적은 **임의 속성(arbitrary property)**입니다. 원본은 기본 부분이 대괄호로 시작하면 별도의 경로로 읽습니다.
+
+대괄호가 닫혔는지 확인하고, 속성 부분의 첫 문자가 소문자나 하이픈인지 확인한 다음, 콜론 위치를 찾습니다. 속성과 값이 모두 있어야 하므로 콜론이 처음이나 끝에 있는 경우를 거절합니다. 그 다음 값은 임의 값 디코더를 거칩니다. 같은 대괄호 표기를 쓰더라도 등록된 루트가 필요한 함수형 임의 값과 계약이 다릅니다.
+
+```ts
+// =======================
+// 예제 4.9: 임의 속성의 경계와 값 검증 (packages/tailwindcss/src/candidate.ts 425~445행)
+// =======================
+    let idx = baseWithoutModifier.indexOf(':')
+    if (idx === -1 || idx === 0 || idx === baseWithoutModifier.length - 1) return
+
+    let property = baseWithoutModifier.slice(0, idx)
+    let value = decodeArbitraryValue(baseWithoutModifier.slice(idx + 1))
+
+    // Values can't contain `;` or `}` characters at the top-level.
+    if (!isValidArbitrary(value)) return
+
+    yield {
+      kind: 'arbitrary',
+      property,
+      value,
+      modifier: parsedModifier,
+      variants: parsedCandidateVariants,
+      important,
+      raw: input,
+    }
+
+    return
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L425-L445)
+
+`isValidArbitrary`는 값이 최상위 세미콜론이나 닫는 중괄호를 통해 다른 선언이나 규칙으로 빠져나가는 형태인지 확인하는 데 사용됩니다. `[color:red;display:none]`처럼 하나의 속성 값 자리에 여러 선언을 넣으려는 후보는 이 경로에서 받아들이지 않습니다. 임의라는 말이 CSS 트리의 경계를 마음대로 바꾸어도 된다는 뜻은 아닙니다.
+
+다만 이 검사를 CSS 전체의 의미 검증기나 범용 보안 필터로 설명할 수는 없습니다. 원본이 확인하는 구문 경계와 브라우저가 최종적으로 허용하는 속성 값은 다른 문제입니다. 특정 값이 문법상 후보에 들어갈 수 있다는 사실만으로 모든 속성에서 원하는 효과를 낸다고 보장되지는 않습니다. 이 단계의 보장은 결과 노드의 모양과 연결해서 읽어야 합니다.
+
+임의 속성도 변형과 중요 표시, 수정자를 함께 가질 수 있습니다. 그래서 공통 필드는 정적·함수형 후보와 닮았지만, 루트 대신 `property`와 `value`가 직접 들어 있습니다. 뒤의 컴파일러는 이 종류를 보고 유틸리티 등록 함수를 찾는 대신 선언을 바로 만들 수 있습니다. 판별자가 서로 다른 생성 경로를 드러냅니다.
+
+## 하이픈의 첫 번째 위치가 정답은 아닙니다
+
+함수형 후보에서는 어디까지가 루트인지 찾아야 합니다. `bg-red-500`을 첫 하이픈에서 자르면 흔한 경우에는 맞지만, `border-l-red-500`처럼 루트 자체에 하이픈이 들어갈 수 있습니다. 원본은 등록 목록에 물어보며 여러 경계를 시도합니다.
+
+```ts
+// =======================
+// 예제 4.10: 등록된 루트를 뒤쪽 하이픈부터 찾기 (packages/tailwindcss/src/candidate.ts 862~880행)
+// =======================
+function* findRoots(input: string, exists: (input: string) => boolean): Iterable<Root> {
+  // If there is an exact match, then that's the root.
+  if (exists(input)) {
+    yield [input, null]
+  }
+
+  // Otherwise test every permutation of the input by iteratively removing
+  // everything after the last dash.
+  let idx = input.lastIndexOf('-')
+
+  // Determine the root and value by testing permutations of the incoming input.
+  //
+  // In case of a candidate like `bg-red-500`, this looks like:
+  //
+  // `bg-red-500` -> No match
+  // `bg-red`     -> No match
+  // `bg`         -> Match
+  while (idx > 0) {
+    let maybeRoot = input.slice(0, idx)
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L862-L880)
+
+우선 전체 이름이 루트로 등록되어 있으면 값이 없는 해석을 내보냅니다. 이어서 가장 뒤의 하이픈부터 잘라 앞부분이 등록된 루트인지 확인합니다. 긴 이름을 먼저 확인하지만 첫 성공에서 전체 탐색을 끝내지는 않습니다. 뒤에서 더 짧은 등록 루트와 나머지 값의 조합도 나올 수 있습니다.
+
+```ts
+// =======================
+// 예제 4.11: 값이 비어 있는 경계를 거르고 다른 루트도 확인 (packages/tailwindcss/src/candidate.ts 881~905행)
+// =======================
+
+    if (exists(maybeRoot)) {
+      let root: Root = [maybeRoot, input.slice(idx + 1)]
+
+      // If the leftover value is an empty string, it means that the value is an
+      // invalid named value, e.g.: `bg-`. This makes the candidate invalid and we
+      // can skip any further parsing.
+      if (root[1] === '') break
+
+      // Edge case: `@-…` is not valid as a variant or a utility so we want to
+      // skip if an `@` is followed by a `-`. Otherwise `@-2xl:flex` and
+      // `@-2xl:flex` would be considered the same.
+      if (root[0] === '@' && exists('@') && input[idx] === '-') break
+
+      yield root
+    }
+
+    idx = input.lastIndexOf('-', idx - 1)
+  }
+
+  // Try '@' variant after permutations. This allows things like `@max` of `@max-foo-bar`
+  // to match before looking for `@`.
+  if (input[0] === '@' && exists('@')) {
+    yield ['@', input.slice(1)]
+  }
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L881-L905)
+
+남은 값이 빈 문자열이면 정상적인 이름 붙은 값이 아니므로 멈춥니다. 컨테이너 계열의 `@`에 관한 예외도 이 경계 안에 있습니다. 이런 예외를 단순히 하이픈 문자열 분리로 해결하려고 하면 루트 등록 정책과 특수 이름을 각 유틸리티 함수에 다시 나누어 넣어야 합니다. 원본은 가능한 루트의 탐색을 파서에 모읍니다.
+
+중요한 점은 루트가 실제로 등록되어 있어야 한다는 것입니다. `totally-new-[10px]`처럼 괄호 형식을 맞춰도 해당 기능을 처리할 함수가 없으면 유효한 함수형 후보가 아닙니다. 임의 값은 기존 유틸리티에 직접 값을 주는 구문이지 임의의 유틸리티 이름을 발명하는 구문은 아닙니다. 임의 속성과 구별해야 하는 이유입니다.
+
+반대로 음수 유틸리티는 문자열 앞의 마이너스를 모든 곳에서 공통으로 떼는 방식이 아닙니다. 원본의 유틸리티 등록 단계는 지원하는 경우 `-m` 같은 별도 함수형 루트를 등록합니다. 후보 파서는 그 등록 여부를 조회합니다. 그래서 여백의 모든 종류에 무조건 음수 문법을 허락하지 않고, 기능이 지원하는 이름 공간 안에서 판단할 수 있습니다.
+
+## 임의 값의 타입 힌트는 유틸리티에게 주는 정보입니다
+
+`bg-[color:var(--brand)]`에서 `color`는 CSS 값의 일부로 그대로 출력할 문자열이 아닙니다. **타입 힌트(type hint)**로 분리되어 생성 함수가 값의 성격을 판단하는 데 사용할 수 있습니다. 같은 루트가 여러 종류의 값을 처리할 때 문자열의 겉모양만으로 판단하기 어려운 경우가 있기 때문입니다.
+
+원본은 디코딩한 임의 값의 앞부분을 읽으며 소문자와 하이픈을 지나가고, 콜론이 나타나면 그 앞을 타입 힌트로 잡습니다. 다른 종류의 문자를 먼저 만나면 타입 힌트가 없는 것으로 읽습니다. 값 안의 모든 콜론을 무조건 힌트 경계로 보지 않는 이유입니다. 이미 값의 함수나 숫자 표현에 들어갔다면 그 콜론은 다른 의미일 수 있습니다.
+
+타입 힌트를 떼어낸 결과가 비거나, 공백뿐인 임의 값이라면 후보를 내보내지 않습니다. `p-[]`를 선언의 빈 값으로 만들어 버리지 않는 것입니다. 타입 힌트는 값을 보완하는 정보이지 빈 값 대신 쓰는 정보가 아닙니다. 파서가 필드를 나누는 것에서 끝나지 않고 그 조합이 최소한의 구조를 만족하는지 확인합니다.
+
+괄호로 CSS 변수를 줄여 적는 `bg-(--brand)`도 별도 경로로 처리합니다. 안의 값이 `--`로 시작하는지 확인한 다음 `var(...)`를 담은 임의 값 형태로 바꿉니다. 이 정규화 뒤의 유틸리티 함수는 괄호 축약 문법을 다시 알 필요가 없습니다. 접두사를 입구에서 제거했던 것과 같은 방식으로 표기 차이를 이른 단계에서 정리합니다.
+
+## 밑줄은 언제 공백이고 언제 이름일까요
+
+임의 값에서 밑줄을 공백으로 쓰는 규칙도 단순한 전체 치환으로 끝나지 않습니다. `decode-arbitrary-value.ts`는 함수가 없는 값이면 빠르게 변환하고, 함수가 있으면 값 AST를 만들어 재귀적으로 처리합니다. `url()`과 `var()`에는 이름을 보존해야 하는 예외가 있기 때문입니다.
+
+```ts
+// =======================
+// 예제 4.12: 함수가 없는 값의 빠른 경로와 함수 값 파싱 (packages/tailwindcss/src/utils/decode-arbitrary-value.ts 4~17행)
+// =======================
+export function decodeArbitraryValue(input: string): string {
+  // There are definitely no functions in the input, so bail early
+  if (input.indexOf('(') === -1) {
+    return convertUnderscoresToWhitespace(input)
+  }
+
+  let ast = ValueParser.parse(input)
+  recursivelyDecodeArbitraryValues(ast)
+  input = ValueParser.toCss(ast)
+
+  input = addWhitespaceAroundMathOperators(input)
+
+  return input
 }
 ```
 
-짧지만 원본과 차이가 크다. 원본의 [`decode-arbitrary-value.ts`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/decode-arbitrary-value.ts#L1-L92)는 함수가 있으면 값 AST를 만든다. `url()` 안의 밑줄과 `var()` 또는 `theme()`의 첫 인자에 있는 밑줄은 일반 공백 치환과 다르게 처리한다. 수학 연산자 주변 공백도 정리한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/decode-arbitrary-value.ts#L4-L17)
 
-이 분기가 막는 문제를 실제 의미로 생각해 보자. 파일 이름의 밑줄이 공백으로 바뀌면 URL이 달라질 수 있다. CSS 변수 이름의 밑줄이 공백으로 바뀌면 다른 토큰이 된다. 모든 밑줄을 같은 방식으로 치환하는 작은 구현은 이 문맥을 모른다.
+`hello_world`의 밑줄과 파일 경로 `my_image.png`의 밑줄은 같은 방식으로 다루면 안 됩니다. URL 안의 밑줄을 공백으로 바꾸면 다른 자원을 가리키게 됩니다. CSS 변수 이름 `--my_color`에서도 밑줄은 식별자의 일부일 수 있습니다. 값의 위치를 알아야 표기 변환이 원래 의미를 보존합니다.
 
-따라서 실습에서 복잡한 URL이나 변수 이름을 임의 값으로 사용할 때는 원본과 같은 결과를 기대하지 않는다. 실습의 목적은 디코딩이라는 별도 단계가 필요함을 보여 주는 데 있다. 문맥별 예외를 완성하려면 값 파서를 더해야 한다.
+```ts
+// =======================
+// 예제 4.13: URL과 변수 첫 인자의 밑줄을 보존 (packages/tailwindcss/src/utils/decode-arbitrary-value.ts 51~75행)
+// =======================
+      case 'function': {
+        if (node.value === 'url' || node.value.endsWith('_url')) {
+          // Don't decode underscores in url() but do decode the function name
+          node.value = convertUnderscoresToWhitespace(node.value)
+          break
+        }
 
-원본은 임의 값의 타입 힌트도 분리한다. `color:`나 `length:` 같은 힌트는 같은 루트의 여러 생성 가능성 중 어떤 의미를 의도했는지 알려 준다. [`candidate.ts`의 타입 힌트 처리](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/candidate.ts#L545-L590)를 읽으면 값 앞의 소문자와 하이픈 구간 뒤 콜론을 확인한다. 실습은 타입 힌트를 해석하지 않으므로 힌트 없는 작은 값만 사용한다.
+        if (
+          node.value === 'var' ||
+          node.value.endsWith('_var') ||
+          node.value === 'theme' ||
+          node.value.endsWith('_theme')
+        ) {
+          node.value = convertUnderscoresToWhitespace(node.value)
+          for (let i = 0; i < node.nodes.length; i++) {
+            // Don't decode underscores to spaces in the first argument of var()
+            if (i == 0 && node.nodes[i].kind === 'word') {
+              node.nodes[i].value = convertUnderscoresToWhitespace(node.nodes[i].value, true)
+              continue
+            }
+            recursivelyDecodeArbitraryValues([node.nodes[i]])
+          }
+          break
+        }
 
-## 파싱 결과를 따라 한 후보를 끝까지 읽기
+```
 
-`hover:md:bg-red-500/50!`을 실습에 넣으면 먼저 변형 문자열 배열 `['md', 'hover']`를 얻는다. 기본 부분의 뒤쪽 중요 표시를 제거하고 `important`를 참으로 만든다. 음수 접두사는 없으므로 `negative`는 거짓이다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/packages/tailwindcss/src/utils/decode-arbitrary-value.ts#L51-L75)
 
-정적 이름 전체와 일치하지 않으면 슬래시를 나눈다. 기본 부분은 `bg-red-500`, 수정자는 이름 있는 `50`이다. 등록된 함수형 루트 중 `bg`가 맞으므로 값은 이름 있는 `red-500`이다. 여기까지는 아직 색을 찾지 않았고 CSS 선택자도 만들지 않았다.
+`url` 함수에서는 내부를 변환하지 않고, `var`나 `theme` 계열에서는 첫 단어 인자를 특별히 처리합니다. 그 밖의 인자에는 다시 재귀 변환을 적용합니다. 함수 전체를 무조건 건너뛰는 것도 아니고 모든 밑줄을 공백으로 바꾸는 것도 아닙니다. 같은 함수 안에서도 인자의 역할에 따라 정책이 다릅니다.
 
-다음 단계의 디자인 시스템은 `md`가 테마의 중단점인지, `hover`가 정적 변형인지 확인한다. 배경색 생성 함수는 `red-500`을 색 네임스페이스에서 찾고 수정자를 투명도로 적용한다. 공통 컴파일러는 선언에 중요 표시를 붙이고 변형을 배열 순서로 감싼다.
+이스케이프된 밑줄은 밑줄 자체로 남습니다. 따라서 작성자는 공백 표기와 실제 밑줄을 구분할 수 있습니다. 이 과정은 후보 표기를 CSS 값의 표기로 옮기는 단계입니다. 원래 클래스 선택자를 만들 때는 디코딩한 값이 아니라 `raw`를 사용해야 하므로, 원문 보존과 값 해석이 함께 필요하다는 점이 다시 보입니다.
 
-이 추적에서 하나라도 빠지면 실패 위치를 분명히 말할 수 있다. 수정자 문법이 잘못되면 후보 파싱 실패다. 색이 없으면 값 해석 실패다. 중단점이 없으면 변형 해석 실패다. 이름 전체가 선택자로 잘못 이스케이프되면 출력 구성의 문제다. 서로 다른 원인을 모두 “클래스를 못 찾았다”로 부르지 않는다.
+## 후보 객체가 생겼다고 CSS가 생긴 것은 아닙니다
 
-## 원본과의 차이와 테스트
+이제 파싱 결과에는 종류, 루트 또는 속성, 값, 수정자, 변형, 중요 표시, 원문이 들어갑니다. 하지만 `bg-missing`이 함수형 후보로 분해되었다고 색상 선언까지 만들어진 것은 아닙니다. 테마에 실제 색이 있는지는 유틸리티 생성 함수가 조회합니다. 문법적으로 가능한 구조와 의미적으로 생성할 수 있는 규칙은 구별됩니다.
 
-실습은 후보 하나에서 하나의 해석만 반환한다. 원본의 다중 루트, 다중 생성 결과를 재현하지 않는다. 음수는 별도 boolean으로 저장하고 변형 파싱은 디자인 시스템 단계로 미룬다. 분수, CSS 변수 괄호 축약, 타입 힌트, 접두사 문법은 지원하지 않는다.
+`04-parsing-candidates/reading-candidates.test.ts`는 실제 패키지에 괄호 안 콜론이 있는 후보, 임의 속성, 변수 축약, 중요 표시, 잘못된 값 경계를 넣습니다. 정상 후보가 원하는 선언을 만들고 잘못된 후보는 규칙을 만들지 않는지 확인합니다. 파서 내부의 사소한 지역 변수 이름보다 바깥으로 드러나는 문법 계약을 검증하는 테스트입니다.
 
-테스트는 `hover:md:bg-red-500/50!`의 객체 필드를 직접 검사한다. 음수 임의 마진도 따로 검사한다. 잘못된 수정자 개수, 빈 임의 값, 빈 변형, 세미콜론을 포함한 임의 속성, 양쪽 중요 표시를 넣어 `null`이 나오는지 확인한다.
+분수와 수정자의 구별도 실제 결과로 확인합니다. `w-1/2`는 폭 계산으로, `bg-brand/50`은 색 혼합으로 이어져야 합니다. 두 값 모두 슬래시가 있다는 이유로 같은 의미를 강제하면 이 검증에서 드러납니다. 또한 URL과 변수 이름의 밑줄이 유지되는지를 확인해 단순 치환으로 바꾸었을 때 생기는 회귀를 잡습니다.
 
-의미적 실패는 컴파일러 테스트에서 검사한다. `-p-4`, `p-4/50`, 없는 색, 모르는 변형, 지원하지 않는 compound 조합은 선언을 만들지 않는다. 이렇게 구문 검사와 의미 검사를 나누면 작은 파서의 책임이 넓어지는 것을 막을 수 있다.
+미니 컴파일러의 `segment` 테스트는 괄호 깊이에 따라 콜론을 건너뛰는 경로를 짧게 손으로 따라가게 합니다. 먼저 각 문자에서 깊이가 어떻게 바뀌는지 적고, 최상위 콜론에서만 조각이 만들어지는지 봅니다. 그 작은 추적 뒤 원본의 후보 제너레이터로 돌아오면, 분리된 조각에 등록 정보와 의미를 조금씩 더하는 흐름을 읽기 쉬워집니다.
 
-## 정리와 연습 문제
+## 정리하면
 
-후보 파서는 CSS를 곧바로 출력하지 않는다. 원문을 보존하면서 변형, 중요 표시, 음수, 루트, 값, 수정자를 구조화한다. 같은 기호가 여러 문맥에서 나타나기 때문에 최상위 구분자 분할이 필요하며, 등록된 이름 공간이 루트 해석에 참여한다.
+- `segment`는 괄호와 문자열 문맥을 기억해 최상위 구분자만 나눕니다.
+- 접두사는 입구에서 확인해 제거하고, 변형은 AST를 감쌀 적용 순서로 저장합니다.
+- 정적 이름과 함수형 루트는 등록 목록을 기준으로 판단하며, 하나의 문자열에서 여러 해석이 나올 수 있습니다.
+- 슬래시의 분수 가능성, 임의 값의 타입 힌트처럼 뒤 단계가 판단할 정보는 후보에 보존합니다.
+- 임의 값 디코딩은 URL과 변수 이름을 구별하며, 파싱 성공과 CSS 생성 성공은 같지 않습니다.
 
-1. 실습에 `w-1/2`를 추가한다. 해답 방향은 수정자를 무조건 투명도로 해석하지 않고 값에 분수 정보를 보관한 뒤 크기 유틸리티가 사용하게 하는 것이다.
-2. `bg-[color:var(--brand)]`의 타입 힌트를 별도 필드로 저장한다. 해답 방향은 값 파싱과 실제 값 선택을 분리하고, 지원하지 않는 타입 힌트를 생성 함수가 거절하게 하는 것이다.
-3. `url()`과 `var()` 안의 밑줄을 보존하는 디코더를 만든다. 해답 방향은 정규식 예외를 계속 늘리기보다 함수 이름과 인자 구조를 읽는 작은 값 파서를 두는 것이다.
-4. 두 함수형 루트가 겹칠 때 가능한 해석을 모두 반환하도록 바꾼다. 해답 방향은 단일 반환형을 배열이나 생성기로 바꾸고, 컴파일 단계에서 성공한 결과만 모으는 것이다.
+제가 이 파일에서 배운 것은 모호함을 너무 빨리 없애지 않는 태도입니다. 콜론이나 슬래시 하나를 봤다고 즉시 한 뜻으로 고정하면 다음 단계가 필요한 정보를 잃습니다. 먼저 문맥을 보존해서 조각을 나누고, 등록된 루트를 확인하고, 그 기능을 아는 코드에 최종 결정을 넘기는 편이 더 정확합니다.
+
+다음 장에서는 후보 안의 이름 붙은 값이 테마에서 무엇을 찾는지 읽습니다. `brand`라는 짧은 이름이 어떤 네임스페이스에 연결되는지, 같은 토큰도 옵션에 따라 왜 값 자체가 되거나 CSS 변수 참조가 되는지 살펴보겠습니다.

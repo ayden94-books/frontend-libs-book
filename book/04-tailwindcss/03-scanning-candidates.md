@@ -1,166 +1,470 @@
-# 3장. 소스 텍스트에서 후보 찾기
+# 3장. 클래스가 아닌 단어까지 찾는 스캐너
 
-## 이 장의 질문
+`class`라는 단어도 후보로 나온다면 스캐너가 잘못된 것일까요? 저는 처음 Rust 쪽의 테스트를 읽을 때 기대값에 일반 단어가 섞여 있는 것이 이상했습니다. CSS를 만들려고 클래스를 찾는 프로그램인데, 클래스 속성의 이름까지 돌려주고 있었습니다. 그런데 다음 단계의 컴파일러와 연결해서 읽으니, 이 느슨함이 어디에서 멈추는지를 먼저 정한 설계라는 것을 알게 되었습니다.
 
-HTML, JSX, JavaScript 배열, 템플릿 문자열처럼 서로 다른 형식에서 클래스 후보를 찾으려면 모든 언어의 파서를 구현해야 하는가. 이 장에서는 소스를 실행하거나 완전히 해석하지 않고 문자열 구간을 찾는 방법을 만든다. 동시에 Rust Oxide의 파일 탐색과 후보 추출을 구분하고, 왜 후보 추출기는 넓게 찾고 컴파일러는 엄격하게 판단하는지 설명한다.
+이 장에서 읽을 코드는 `crates/oxide/src`에 있습니다. TypeScript로 만든 실습 추출기를 원본이라고 설명하지 않고, 실제 Rust 스캐너와 그 아래 `extractor`의 상태 기계를 따라갑니다. 후보를 넓게 발견하는 일과 그 후보를 CSS로 허락하는 일이 왜 다른지, 그 경계를 코드에서 확인하겠습니다.
 
-먼저 후보(candidate)라는 단어를 분명히 하자. 후보는 CSS를 생성할 가능성이 있는 문자열이다. 이미 유효하다고 증명한 클래스가 아니다. `className`이나 `true` 같은 문자열이 후보 목록에 나타나도 그것만으로 추출기의 오류라고 볼 수 없다. 출력 여부는 테마와 등록된 유틸리티를 아는 다음 단계에서 결정한다.
+## lib.rs는 입구이고 상태는 scanner에 있습니다
 
-## class 속성만 찾으면 놓치는 입력
+파일 이름만 보고 `lib.rs`에서 모든 동작을 찾으려고 하면 길을 잃기 쉽습니다. 이 버전의 `lib.rs`는 모듈과 공개 이름을 연결하는 짧은 입구입니다.
 
-HTML만 생각하면 `class="..."` 안의 내용을 찾고 공백으로 나누면 될 것 같다. 그러나 React에서는 `className`을 사용하고, 클래스 목록을 함수 인자로 전달하거나 배열로 만들 수도 있다. 조건부 객체의 키에 유틸리티 이름을 적는 경우도 있다. CSS 클래스의 사용 위치를 하나의 속성 문법에만 묶을 수 없다.
+```rs
+// =======================
+// 예제 3.1: Oxide의 공개 모듈과 Scanner 연결 (crates/oxide/src/lib.rs 1~12행)
+// =======================
+pub mod cursor;
+pub mod extractor;
+pub mod fast_skip;
+pub mod glob;
+pub mod paths;
+pub mod scanner;
+pub mod throughput;
 
-속성 문법을 추가할 때마다 정규식을 늘리는 방식도 한계가 있다. JSX, Vue 템플릿, 서버 템플릿의 표현 방식이 다르고 문자열 안에 다른 언어가 중첩될 수 있다. 파일 확장자별로 언어의 전체 AST를 만드는 방법은 정확한 정보를 얻을 수 있지만 도구가 알아야 할 문법과 의존성이 크게 늘어난다.
+pub use glob::GlobEntry;
+pub use scanner::sources::PublicSourceEntry;
+pub use scanner::ChangedContent;
+pub use scanner::Scanner;
+```
 
-Tailwind의 원본 추출기는 다른 경계를 선택한다. 언어 전체의 의미를 이해하지 않고 후보처럼 보이는 바이트 구간을 찾는다. 이 선택은 동적 표현식의 결과를 계산하지 않는다는 제한과 함께 온다. 제한을 이해하지 못하면 스캐너가 찾아낼 수 없는 이름을 마크업에 적고 테마 설정만 의심하게 된다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/lib.rs#L1-L12)
 
-예를 들어 `bg-${color}-500`이라는 템플릿 안에 `bg-red-500`이라는 완성된 문자열은 없다. `color`의 실행 결과를 알아야만 그 이름을 만들 수 있다. 추출기는 JavaScript 프로그램을 평가하지 않는다. 따라서 완성된 후보 문자열을 소스에 적는 방식과 조각을 런타임에 조합하는 방식은 추출 관점에서 다르다.
+`Scanner`는 `scanner`에서, `PublicSourceEntry`는 그 아래 `sources`에서 내보냅니다. 반면 `extractor`는 별도 모듈입니다. 이 구분은 폴더 배치 취향만이 아닙니다. 어떤 파일을 읽을지 결정하는 문제와 이미 읽은 바이트에서 어떤 문자열 구간을 찾을지 결정하는 문제가 서로 다른 상태를 필요로 합니다.
 
-이것은 React 상태가 동적이면 Tailwind를 사용할 수 없다는 뜻이 아니다. 상태에 따라 이미 완성된 여러 문자열 중 하나를 선택하는 경우에는 그 문자열들이 소스에 있다. 동적인 것은 선택 결과이지 후보의 철자 자체가 아니다. 스캐너가 보는 것은 실행 결과가 아니라 정적인 텍스트라는 기준으로 두 경우를 구분하면 된다.
+파일을 찾는 쪽에는 탐색 기준과 무시 규칙, 이미 본 경로, 수정 시각이 필요합니다. 텍스트를 읽는 쪽에는 현재 위치와 문자열 경계, 괄호의 깊이가 필요합니다. 파일의 수정 시각을 아는 코드가 `hover:`의 문법도 알아야 할 이유는 없습니다. 반대로 대괄호 안의 값을 읽는 상태 기계에 작업 디렉터리를 넘길 필요도 없습니다.
 
-## 원본의 디렉터리부터 읽는다
+실제 `Scanner`에는 두 경계를 연결하기 위한 상태가 들어 있습니다. 여기서는 후보와 증분 스캔에 관계된 부분을 보겠습니다.
 
-`crates/oxide/src`에는 `scanner`와 `extractor`가 따로 있다. `scanner`에는 소스 탐색과 자동 감지, 경로와 glob 처리가 있고, `extractor`에는 후보, 유틸리티, 변형, 임의 값, 문자열 등의 상태 기계가 있다. 이 구조를 파일 목록으로 먼저 확인하면 `Scanner`라는 이름 하나에 서로 다른 책임을 섞지 않을 수 있다.
+```rs
+// =======================
+// 예제 3.2: 후보 집합과 파일 변경 추적을 구분 (crates/oxide/src/scanner/mod.rs 77~92행)
+// =======================
 
-[`scanner/mod.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L58-L99)의 상태에는 발견한 파일과 디렉터리, 후보 집합, 수정 시각, 마지막 스캔 파일 목록이 있다. 파일 시스템을 읽는 단계에서 필요한 상태다. 클래스의 색이나 간격 값은 이 구조체의 필드가 아니다.
+    /// Track unique set of candidates
+    candidates: FxHashSet<String>,
 
-[`extractor/mod.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L24-L72)는 입력 바이트를 받는 `Extractor`를 정의한다. 결과 열거형은 다음 두 종류를 구분한다.
+    /// Track mtimes for files so incremental scans can skip unchanged files.
+    mtimes: FxHashMap<PathBuf, SystemTime>,
 
-```rust
+    /// Files that were scanned during the last `scan()` call.
+    scanned_files: Vec<String>,
+
+    /// Whether we've completed at least one full scan. When false, we skip
+    /// mtime tracking entirely so the initial build stays fast.
+    has_scanned_once: bool,
+
+    /// Whether sources have been scanned since the last `scan()` call
+    sources_scanned: bool,
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L77-L92)
+
+`candidates`는 중복을 제거한 이름 집합이고, `mtimes`는 파일별 수정 시각입니다. 같은 후보가 여러 파일에서 발견되면 후보 집합에서는 하나면 충분하지만, 어떤 파일을 다시 읽어야 하는지는 파일별 정보가 있어야 판단할 수 있습니다. 서로 다른 키를 가진 두 캐시가 함께 있다고 볼 수 있습니다.
+
+`scanned_files`는 마지막 스캔에서 읽은 파일을 나타냅니다. 전체로 알고 있는 파일 목록과 이번에 읽은 파일 목록도 같지 않습니다. 통합 도구가 변경 범위나 관찰 대상을 알아야 할 때 이 구분이 필요합니다. '스캔 결과'라는 이름 하나로 파일 목록, 후보 목록, 변경 목록을 섞지 않아야 호출하는 쪽도 정확히 반응할 수 있습니다.
+
+`has_scanned_once`의 주석은 첫 전체 스캔에서는 수정 시각 추적을 건너뛴다고 설명합니다. 증분 작업의 비용을 줄이기 위한 정보도 처음부터 언제나 필요하지는 않은 셈입니다. 초기 실행과 반복 실행이 다른 조건을 갖는다는 사실이 상태로 표현되어 있습니다. 이 코드만으로 성능 수치를 단정할 수는 없지만, 어떤 비용을 어느 시점에 지불하려는지는 읽을 수 있습니다.
+
+## 두 입력 형태가 같은 추출기로 갑니다
+
+변경된 내용은 파일 경로일 수도 있고 이미 메모리에 있는 문자열일 수도 있습니다. `ChangedContent`의 두 경우가 그 차이를 표현합니다.
+
+```rs
+// =======================
+// 예제 3.3: 파일과 메모리 내용을 구분하는 입력 (crates/oxide/src/scanner/mod.rs 35~39행)
+// =======================
+
+#[derive(Debug, Clone)]
+pub enum ChangedContent {
+    File(PathBuf, String),
+    Content(String, String),
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L35-L39)
+
+둘 다 문자열 필드를 갖는다고 같은 자료로 취급하지 않습니다. 파일 경로는 존재하는지, 허용된 경로인지 확인한 뒤 읽어야 하지만, 내용 자체가 들어왔다면 이미 읽을 바이트를 갖고 있습니다. `scan_content`는 이 둘을 나누어 파일 검증이 필요한 경로와 바로 추출할 경로를 구별합니다. 외부 입력의 차이가 타입에서 먼저 드러납니다.
+
+`scan`은 소스를 발견하고 추출한 다음 전체 후보 집합을 정렬해서 돌려줍니다. 반면 내부 `extract_candidates`는 이번에 새로 발견한 후보를 만들고 이전에 보았던 이름을 제거합니다. 반환 배열만 보면 비슷하지만 어느 수명의 결과인지가 다릅니다. 이 함수를 호출하는 통합은 전체 목록인지 추가분인지를 알고 있어야 합니다.
+
+```rs
+// =======================
+// 예제 3.4: 읽은 내용에서 새 후보만 남기고 누적 (crates/oxide/src/scanner/mod.rs 221~248행)
+// =======================
+    fn extract_candidates(&mut self, blobs: Vec<Vec<u8>>, css_files: Vec<PathBuf>) -> Vec<String> {
+        // Extract all candidates from the pre-read blobs
+        let mut new_candidates = parse_all_blobs(blobs);
+
+        // Extract all CSS variables from the CSS files
+        if !css_files.is_empty() {
+            let css_variables = extract_css_variables(read_all_files(
+                css_files
+                    .into_iter()
+                    .map(|file| ChangedContent::File(file, "css".into()))
+                    .collect(),
+            ));
+
+            new_candidates.extend(css_variables);
+        }
+
+        // Only keep candidates we haven't seen before
+        for existing in self.candidates.iter() {
+            new_candidates.remove(existing);
+        }
+
+        // Track new candidates for subsequent calls
+        self.candidates.extend(new_candidates.iter().cloned());
+
+        let mut result: Vec<String> = new_candidates.into_iter().collect();
+        result.par_sort_unstable();
+
+        result
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L221-L248)
+
+이미 알고 있는 후보를 `new_candidates`에서 지운 뒤, 새 후보를 누적 집합에 넣습니다. '새 후보만 반환한다'와 '이전 후보를 잊는다'는 다른 말입니다. 원본은 이번 결과를 작게 만들면서도 스캐너 전체의 기억은 유지합니다. 파일에서 클래스를 지웠다는 이유로 이 집합의 항목이 여기서 자동 삭제되는 코드는 없습니다.
+
+이 성질은 1장에서 본 코어 빌더의 추가 계약과 연결됩니다. 스캐너는 새 후보를 찾아 전달하고, 빌더는 그 후보를 누적할 수 있습니다. 두 층이 서로 다른 일을 하면서도 같은 방향으로 상태를 확장합니다. 제거를 포함한 완전한 재구성이 필요한 시점은 이 추가 경로 바깥의 수명 관리에서 판단해야 합니다.
+
+또한 CSS 파일은 일반 소스와 다른 경로로 들어갑니다. 이 분기에서는 CSS 변수 사용을 추출해 후보 집합에 합칩니다. 스타일시트 안에 이미 쓰인 변수 때문에 테마 변수가 남아야 할 수 있기 때문입니다. 따라서 스캐너가 코어에 건네는 모든 문자열을 곧바로 '클래스 이름'이라고 부르면 정확하지 않습니다. 일부 문자열은 사용된 변수에 대한 정보입니다.
+
+## valid가 아니라 valid looking입니다
+
+추출기의 반환 타입은 이 장의 핵심을 주석으로 말해 줍니다.
+
+```rs
+// =======================
+// 예제 3.5: 후보와 CSS 변수는 원본 바이트 구간을 빌립니다 (crates/oxide/src/extractor/mod.rs 24~37행)
+// =======================
+#[derive(Debug)]
+pub enum Extracted<'a> {
+    /// Extracted a valid looking candidate
+    ///
+    /// E.g.: `flex`
+    ///
     Candidate(&'a [u8]),
-```
 
-```rust
+    /// Extracted a valid looking CSS variable
+    ///
+    /// E.g.: `--my-variable`
+    ///
     CssVariable(&'a [u8]),
+}
 ```
 
-짧은 타입만 보아도 두 가지 사실을 읽을 수 있다. 후보와 CSS 변수 참조는 같은 결과 종류가 아니다. 또한 반환하는 것은 입력과 수명이 연결된 바이트 슬라이스(slice)다. 여기에서 매번 새 문자열을 만들기보다 원본 입력의 구간을 가리킬 수 있다. 이후 소유한 문자열 집합으로 모으는 단계와 구별해야 한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L24-L37)
 
-Rust의 수명 표기가 낯설어도 이 장을 읽는 데 모든 문법을 알 필요는 없다. 핵심은 추출 결과가 입력의 어느 구간인지 표현한다는 점이다. TypeScript 실습은 문자열의 `slice` 결과를 반환하지만, 원본은 바이트 범위를 나타내는 `Span`과 슬라이스를 중심으로 움직인다.
+`Candidate`의 설명은 유효한 후보가 아니라 유효해 보이는 후보입니다. 이 단계는 테마도, 등록된 사용자 정의 유틸리티도 받지 않습니다. `bg-brand`가 어떤 색을 뜻하는지 판단할 수 없으며, 그 판단을 하려고 들면 모든 스캔이 컴파일 환경에 묶여 버립니다. 대신 클래스일 가능성이 있는 구간을 보존합니다.
 
-## 관대한 추출과 엄격한 해석을 분리한다
+반환값이 `&[u8]`라는 점도 중요합니다. 추출할 때마다 새 문자열을 만들어 복사하는 대신 원본 입력의 바이트 구간을 빌립니다. Rust의 수명 표시는 결과가 원래 입력보다 오래 살아 있을 수 없다는 관계를 타입에 담습니다. 이 추출 단계에서 모든 결과를 소유 문자열로 바꾸지 않고, 집합을 모아 최종 결과를 만들 때 필요한 소유권을 마련할 수 있습니다.
 
-추출기가 색상표를 받지 않는 이유를 생각해 보자. 같은 `bg-brand` 문자열도 프로젝트 A에서는 등록된 색이고 프로젝트 B에서는 없는 색일 수 있다. 스캐너가 이름의 존재 여부를 판단하려면 테마와 사용자 정의 유틸리티까지 알아야 한다. 그러면 소스 텍스트를 읽는 단계가 스타일시트 설정에 강하게 연결된다.
+구간을 나타내는 `Span`은 시작과 끝을 모두 포함하는 범위입니다.
 
-반면 문자열을 넓게 찾고 뒤에서 판단하면 추출기는 여러 환경에서 재사용할 수 있다. 테마를 바꿔도 소스의 문자열 경계를 찾는 규칙은 크게 달라지지 않는다. 일반 단어를 일부 추가로 반환하는 비용과 실제 필요한 후보를 놓치는 비용도 다르다. 앞의 경우는 컴파일러가 거절하면 되지만 뒤의 경우는 스타일이 생성되지 않는다.
+```rs
+// =======================
+// 예제 3.6: 포함 범위로 바이트를 자르는 Span (crates/oxide/src/extractor/machine.rs 3~21행)
+// =======================
+#[derive(Debug, Clone, Copy)]
+pub struct Span {
+    /// Inclusive start position of the span
+    pub start: usize,
 
-원본 테스트는 이 계약을 그대로 보여 준다. [`extractor/mod.rs`의 추출 테스트](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L340-L425)에서 HTML의 `class`나 객체의 `true`가 결과에 포함된 예가 있다. 추출 결과가 CSS를 만들 이름의 최종 목록과 같아야 한다고 가정하면 이 테스트를 잘못 읽게 된다.
+    /// Inclusive end position of the span
+    pub end: usize,
+}
 
-그렇다고 추출기가 문법을 전혀 검사하지 않는 것은 아니다. `flex!block`처럼 유틸리티 끝이라고 생각한 지점에 다른 글자가 붙으면 전체 후보를 거절하는 사례도 있다. 뒤쪽 컴파일러에 넘길 만한 구간을 찾는 어휘적 검사는 한다. 생략한 것은 프로젝트 환경을 필요로 하는 의미 해석이다.
-
-이 구분을 두 층으로 적어 두면 좋다. 어휘적 질문은 “이 구간이 후보의 경계를 만족하는가”이고 의미적 질문은 “이 이름이 현재 디자인 시스템에서 선언을 만드는가”다. 둘 다 유효성 검사처럼 보이지만 필요한 정보와 실패의 의미가 다르다.
-
-## 최소 추출기의 입력 계약
-
-실습의 `scanCandidates(source)`는 문자열 하나를 받아 중복을 제거한 문자열 배열을 반환한다. 파일 경로, 수정 시각, 확장자는 받지 않는다. 테스트가 소스 문자열을 직접 준비하므로 파일 시스템 탐색과 후보 추출을 독립적으로 관찰할 수 있다.
-
-가장 작은 구현은 공백으로 나누는 것이다. 이 방식은 이미 클래스 목록만 들어온 경우에는 유용하다. 그러나 전체 HTML을 주면 따옴표, 등호, 태그 경계가 토큰에 붙는다. 그래서 다음 단계에서는 공백뿐 아니라 따옴표와 몇 가지 소스 문장 구분자도 경계로 본다.
-
-문제는 경계로 정한 문자가 임의 값 안에도 나타날 수 있다는 것이다. `[content:"hello_world"]` 안의 따옴표는 클래스 후보의 끝이 아니다. `[&>[data-slot=icon]:last-child]:flex` 안의 `>`와 `=`도 후보 밖의 태그 구분자가 아니다. 따라서 경계 문자를 무조건 적용하지 않고 괄호 안인지 먼저 확인한다.
-
-실습은 후보 시작점마다 `end`, `quote`, `brackets`를 두고 앞으로 읽는다. 괄호가 열리면 기대하는 닫는 문자를 스택에 넣는다. 괄호 안의 문자열은 대응하는 따옴표가 나올 때까지 보존한다. 역슬래시는 다음 문자와 함께 건너뛴다. 바깥 경계를 만났을 때 현재 구간을 후보로 추가한다.
-
-`labs/04-tailwindcss/compiler/scanner.ts`의 결과 처리 부분이다.
-
-```ts
-    const raw = source.slice(start, end).replace(/:$/, '')
-    if (raw && !quote && brackets.length === 0 && !raw.includes('${')) {
-      candidates.add(raw)
+impl Span {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
     }
-  }
-  return [...candidates].sort()
+
+    #[inline(always)]
+    pub fn slice<'a>(&self, input: &'a [u8]) -> &'a [u8] {
+        &input[self.start..=self.end]
+    }
+}
 ```
 
-끝의 콜론을 제거하는 것은 객체 키처럼 보이는 간단한 입력을 다루기 위한 학습용 정책이다. 원본의 모든 경계 예외를 재현하지 않는다. `Set`은 같은 후보가 여러 번 나와도 결과에 한 번만 남게 한다. 마지막 정렬은 이 함수의 반환 순서를 결정적으로 만든다. 이 정렬이 CSS 우선순위를 결정하는 정렬은 아니라는 점에 주의한다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/machine.rs#L3-L21)
 
-추출 결과를 사전순으로 정리하는 이유는 테스트와 관찰을 쉽게 하기 위해서다. 실제 CSS 순서는 8장에서 변형과 속성 순서에 따라 다시 정한다. 서로 다른 정렬을 같은 이름으로 뭉뚱그리면 소스 순서가 결과를 결정한다고 오해하기 쉽다.
+TypeScript의 `slice(start, end)`에 익숙한 독자는 끝 인덱스의 의미를 한 번 더 확인해야 합니다. 여기서는 `..=`로 끝을 포함합니다. 서로 다른 언어의 구현을 손으로 따라갈 때 같은 숫자를 그대로 옮기면 마지막 바이트를 빠뜨리기 쉽습니다. 타입 이름보다 실제로 구간을 자르는 연산을 읽어야 합니다.
 
-## 시작 경계도 검사해야 한다
+스캐너가 뜻을 확정하지 않는다고 아무 문자나 무조건 결과로 만드는 것은 아닙니다. 후보의 시작과 끝, 괄호 균형, 문자열의 닫힘 같은 어휘적 조건은 확인합니다. 다만 '이 구간을 후보로 넘길 만한가'와 '이 후보로 실제 CSS를 만들 수 있는가'의 기준을 분리합니다. 느슨함은 검증의 부재가 아니라 검증 범위를 정한 결과입니다.
 
-끝 경계만 검사하면 더 긴 문자열의 일부를 유효한 후보로 착각할 수 있다. 예를 들어 긴 식별자 안에 `flex`라는 글자가 포함되었다고 해서 별도의 클래스 사용이라고 볼 수 없다. 후보 앞에 어떤 문자가 있었는지도 확인해야 한다.
+## 상태 기계 둘이 같은 위치를 읽습니다
 
-원본의 [`boundary.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/boundary.rs#L1-L36)는 앞 경계와 뒤 경계를 따로 검사한다. 입력의 처음과 끝에는 널 바이트에 해당하는 경계 값을 사용하고, 실제 앞뒤 문자가 있으면 그 문자를 분류한다. 앞과 뒤에 허용되는 문자 집합이 같다고 가정하지 않는다.
+**상태 기계(state machine)**는 읽은 문자에 따라 현재 상태와 다음 행동을 바꾸는 장치입니다. `CandidateMachine`은 이름 전체를 찾지만, 변형 부분과 유틸리티 부분의 자세한 문법은 각각의 하위 기계에 맡깁니다. 같은 위치에서 두 해석을 시작할 수 있도록 커서를 복제합니다.
 
-같은 파일의 분류에는 공백과 따옴표처럼 양쪽에서 쓸 수 있는 문자 외에 앞에서만 또는 뒤에서만 허용되는 문자가 있다. Angular, Twig, Svelte 등의 소스 형태를 설명하는 주석도 붙어 있다. 파일 형식 전체를 파싱하지 않더라도 자주 나타나는 경계 형태를 어휘 수준에서 고려할 수 있다.
+```rs
+// =======================
+// 예제 3.7: 같은 위치에서 변형과 유틸리티를 각각 시도 (crates/oxide/src/extractor/candidate_machine.rs 73~102행)
+// =======================
+            let mut variant_cursor = cursor.clone();
+            let variant_machine_state = self.variant_machine.next(&mut variant_cursor);
 
-실습은 작은 정규식 하나로 경계 집합을 근사한다. 원본의 비대칭 경계와 언어별 예외를 완전히 재현하지 않는다. 때문에 더 많은 일반 문자열을 반환할 수 있고 일부 특수 문맥을 놓칠 수 있다. 이 차이는 유틸리티 생성 함수의 문제가 아니라 추출 범위의 문제다.
+            let mut utility_cursor = cursor.clone();
+            let utility_machine_state = self.utility_machine.next(&mut utility_cursor);
 
-원본의 경계 코드를 읽은 뒤에는 스캐너 성능이나 정확도를 단어 하나로 평가하기 어려워진다. 후보의 내부 문법을 잘 읽어도 경계 규칙이 틀리면 다른 문자열 일부를 잘못 잡는다. 반대로 경계를 좁히면 특정 템플릿 언어에서 필요한 후보를 놓칠 수 있다. 테스트에 입력을 감싸는 여러 형태가 등장하는 이유다.
+            match (variant_machine_state, utility_machine_state) {
+                // No variant, but the utility machine completed
+                (MachineState::Idle, MachineState::Done(utility_span)) => {
+                    cursor.move_to(utility_cursor.pos + 1);
 
-## CandidateMachine은 두 하위 기계를 조합한다
+                    let span = match self.last_variant_end_pos {
+                        Some(end_pos) => {
+                            // Verify that the utility is touching the last variant
+                            if end_pos + 1 != utility_span.start {
+                                return self.restart();
+                            }
 
-[`candidate_machine.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/candidate_machine.rs#L9-L99)의 구조체에는 후보 시작 위치, 마지막 변형의 끝 위치, 유틸리티 기계, 변형 기계가 있다. 변형과 유틸리티를 하나의 거대한 분기로 읽는 대신 각 하위 기계가 같은 위치에서 무엇을 찾는지 확인한다.
+                            Span::new(self.start_pos, utility_span.end)
+                        }
+                        None => utility_span,
+                    };
 
-이 파일은 현재 커서를 복사해서 변형 기계와 유틸리티 기계에 각각 전달한다. 어느 쪽이 완료되었는지 조합에 따라 다음 행동이 달라진다. 유틸리티만 완료되면 후보를 끝낼 수 있고, 변형이 완료되면 그 뒤에 유틸리티가 이어지는지 계속 확인한다. 두 결과가 모두 가능한 경우에는 문맥에 따라 해석을 선택한다.
+                    // Ensure the span has valid boundary characters before and after
+                    if !has_valid_boundaries(&span, cursor.input) {
+                        return self.restart();
+                    }
 
-특히 변형과 유틸리티가 바로 붙어 있는지 검사한다. `hover:` 다음에 임의의 공백이 있고 `flex`가 있다고 해서 하나의 `hover:flex` 후보로 합치면 안 된다. 마지막 변형 끝 위치와 유틸리티 시작 위치를 비교하면 떨어진 토큰을 잘못 연결하지 않을 수 있다.
+                    return self.done_span(span);
+                }
+```
 
-[`candidate_machine.rs`의 객체 키 예외](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/candidate_machine.rs#L99-L146)는 `underline: true`를 설명한다. 콜론이 있다고 해서 항상 변형 구문인 것은 아니다. 앞에 다른 변형이 없고 뒤가 공백 또는 끝인 상황을 보고 `underline`을 독립 후보로 취급할 수 있다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/candidate_machine.rs#L73-L102)
 
-이 구조를 TypeScript 실습에 그대로 복제하지는 않는다. 실습은 후보 구간을 먼저 넓게 자르고 후보 파서가 콜론을 나누게 한다. 그 결과 코드가 짧아지지만 원본의 각 기계가 제공하는 정밀한 경계 검사는 줄어든다. 원본을 “정규식 스캔”으로 부르지 않고 상태 기계의 조합으로 설명해야 하는 이유다.
+`hover`라는 글자를 읽는 동안 그것이 `hover:flex`의 변형인지 일반 단어인지 아직 확정되지 않을 수 있습니다. 한쪽 해석을 먼저 선택하고 다른 가능성을 버리면 뒤의 콜론을 만난 뒤 복구해야 합니다. 원본은 변형 기계와 유틸리티 기계를 같은 출발점에서 실행하고 두 결과의 조합을 봅니다.
 
-## 임의 값은 대괄호만 세어서는 안 된다
+복제하는 것은 입력 전체가 아니라 원본 바이트를 가리키는 커서와 위치입니다. `Cursor`는 입력 참조와 `pos`를 가진 작은 값입니다. 여러 해석을 시도하는 구조가 반드시 큰 입력 복사를 뜻하지는 않습니다. 탐색 상태와 실제 데이터를 분리하면 같은 자료를 여러 관점에서 읽을 수 있습니다.
 
-임의 값에는 함수 호출, 중첩 대괄호, 문자열이 들어갈 수 있다. `[url('...')]`처럼 괄호와 따옴표가 함께 등장하면 한 종류의 깊이 숫자로는 상태를 충분히 표현하기 어렵다. 문자열 안의 괄호는 스택을 바꾸면 안 되고, 서로 다른 괄호는 올바른 순서로 닫혀야 한다.
+변형이 없고 유틸리티만 완성되면 후보의 끝을 얻습니다. 이전 변형이 있었다면 그 끝 다음에 유틸리티가 바로 붙어 있는지 확인합니다. `hover: flex`처럼 사이에 공백이 있는 두 구간을 임의로 합쳐 `hover:flex`로 만들지 않습니다. 스캐너는 존재하는 문자열 구간을 찾는 장치이지, 분리된 조각을 조합해 새로운 이름을 만드는 실행기가 아닙니다.
 
-[`arbitrary_value_machine.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/arbitrary_value_machine.rs#L18-L112)는 `BracketStack`과 `StringMachine`을 별도로 사용한다. 역슬래시 뒤의 공백을 거절하고, 중첩 괄호의 짝을 확인하며, 문자열은 다른 기계에 맡긴다. 빈 대괄호도 완성된 임의 값으로 보지 않는다.
+그 뒤에는 후보 앞뒤 경계도 검사합니다. 긴 식별자 안에서 우연히 유틸리티처럼 보이는 부분을 발견했다고 모두 내보내면 불필요한 후보가 크게 늘어날 수 있습니다. 시작과 끝의 이웃 문자를 보고 독립된 구간으로 볼 수 있는지 확인합니다. 내부 문법이 맞는 것과 바깥 경계가 맞는 것을 따로 검사하는 구조입니다.
 
-같은 구현에는 `${`처럼 보이는 보간(interpolation) 구문을 거절하는 분기가 있다. 추출기가 실행 결과를 추측하지 않는다는 계약이 구체적인 문자 검사로 이어지는 부분이다. TypeScript 실습도 `${`가 들어간 구간은 후보로 채택하지 않는다. 다만 원본의 모든 언어별 보간 문법을 인식하는 것은 아니다.
+## 객체 키가 클래스일 수도 있습니다
 
-원본의 [`임의 값 테스트`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/arbitrary_value_machine.rs#L164-L190)는 문자열 안에 균형이 맞지 않는 것처럼 보이는 괄호가 있어도 문자열 단위로 처리해야 하는 사례를 담는다. 이것은 파서 전체가 아니라 추출기에도 문자열 상태가 필요한 이유다.
+변형 기계와 유틸리티 기계가 모두 성공한 경우에는 좀 더 미묘한 결정이 필요합니다. `hover:flex`라면 앞부분은 변형으로 이어져야 하지만, `{ underline: true }`라면 `underline`을 후보로 보존할 이유가 있습니다. 조건부 클래스 객체에 사용되는 모양과 만날 수 있기 때문입니다.
 
-실습의 `decodeArbitrary`는 다음 장에서 밑줄을 공백으로 바꾼다. 스캐너 단계에서 먼저 바꾸지 않는 이유도 여기에서 보인다. 클래스 이름 안의 밑줄은 후보의 원문에 속한다. 추출 과정에서 공백으로 바꾸면 클래스 경계와 선택자 이스케이프에 필요한 원래 철자를 잃는다. 발견 단계에서는 원문을 보존하고 해석 단계에서 의미를 부여한다.
+```rs
+// =======================
+// 예제 3.8: 콜론 뒤 공백이 있는 객체 키를 후보로 남기기 (crates/oxide/src/extractor/candidate_machine.rs 117~136행)
+// =======================
+                    } else {
+                        // We know that there is no variant before this one.
+                        //
+                        // Edge case: JavaScript keys should be considered utilities if they are
+                        // not preceded by another variant, and followed by any kind of whitespace
+                        // or the end of the line.
+                        //
+                        // E.g.: `{ underline: true }`
+                        //          ^^^^^^^^^^        Variant
+                        //          ^^^^^^^^^         Utility (followed by `: `)
+                        let after = cursor.input.get(utility_span.end + 2).unwrap_or(&b'\0');
+                        if after.is_ascii_whitespace() || *after == b'\0' {
+                            cursor.move_to(utility_cursor.pos + 2);
+                            return self.done_span(utility_span);
+                        }
 
-## 바깥 후보가 실패했을 때 안쪽을 다시 본다
+                        self.start_pos = variant_span.start;
+                    }
 
-전체 소스에는 배열과 함수 호출의 대괄호가 많다. `["flex"]`를 처음부터 하나의 임의 속성 후보처럼 읽었다가 실패했더라도 안쪽 문자열의 `flex`는 찾아야 한다. 바깥 구문이 후보가 아니라고 해서 그 범위 전체를 건너뛰면 실제 클래스를 잃는다.
+                    self.last_variant_end_pos = Some(variant_cursor.pos);
+```
 
-원본의 [`extract_sub_candidates`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L179-L214)는 이런 상황에서 대괄호 안쪽을 다시 검사한다. 바깥 후보를 찾았을 때와 실패했을 때의 범위를 이용해 내부 후보를 모은다. 주석에는 함수 호출이 들어간 대괄호에서 안쪽 클래스 이름을 찾는 예가 있다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/candidate_machine.rs#L117-L136)
 
-이후 [`drop_covered_spans`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L216-L234)는 구간을 정렬해서 더 큰 후보에 완전히 덮인 구간을 제거한다. 바깥의 완성된 후보가 유효할 때 내부 조각까지 모두 독립 후보로 남기면 불필요한 결과가 많아지기 때문이다.
+앞에 다른 변형이 없고 콜론 뒤가 공백 또는 입력 끝이면, 원본은 유틸리티 구간을 완성합니다. 주석이 제시한 객체 예제를 그대로 따라가 보면 같은 콜론이 왜 다른 결정을 만드는지 알 수 있습니다. 이미 붙은 변형이 있는지와 다음 문자가 무엇인지가 함께 필요합니다.
 
-실습은 가능한 시작 위치를 다시 검사하는 단순한 방식이다. 따라서 원본처럼 구간을 모으고 포함 관계를 최적화하지 않는다. 입력 길이에 대한 선형 시간 복잡도를 약속하지도 않는다. 짧은 실습 문자열에서는 관찰하기 쉽지만, 대규모 프로젝트의 성능 특성을 재현한 스캐너는 아니다.
+이것은 JavaScript 객체를 완전히 파싱한다는 뜻이 아닙니다. `true`의 값을 계산하거나 조건식의 실행 결과를 확인하지 않습니다. 객체처럼 보이는 텍스트 안에서도 클래스 이름이 될 만한 구간을 잃지 않으려는 어휘적 규칙입니다. 프레임워크마다 전체 문법 파서를 붙이는 대신, 후보 추출에 필요한 국소적인 경계를 처리합니다.
 
-성능을 설명할 때 이 차이를 명확하게 해야 한다. Rust라는 언어 이름만 비교하는 것은 의미가 없다. 실습은 알고리즘 자체가 다르고 문자열 복사와 재검사 정책도 다르다. 이 부에서는 원본의 측정 코드를 실행하지 않으므로 처리량 숫자를 주장하지 않는다.
+같은 파일의 `test_candidate_extraction`에는 이 입력의 기대값으로 `underline`과 `true`가 함께 적혀 있습니다. 따라서 일반 단어가 섞이는 것은 이 소스가 기록한 계약 안에 있습니다. 여기에서 Rust 테스트를 실행한 결과라고 말하는 것은 아니며, 읽은 테스트의 기대값이 어떤 정책을 드러내는지 설명하는 것입니다.
 
-## CSS 변수 추출은 후보 추출의 부록이 아니다
+`true`를 제거하는 일을 이 기계에 넣으면 더 정확해 보일 수 있습니다. 하지만 앞으로 사용자가 `true`라는 정적 유틸리티를 등록할 수 있는지까지 스캐너가 알아야 한다면 환경 의존성이 생깁니다. 현재 구현은 텍스트 단계에서 남길 수 있는 이름을 보존하고, 실제 등록 여부는 컴파일러가 판단하도록 둡니다. 앞 단계의 확신을 과장하지 않는 설계입니다.
 
-원본 `Extractor`는 CSS 변수 기계를 따로 돌린다. CSS 파일에서 변수를 추출하는 경로는 정의 자체보다 사용을 찾기 위해 `var(`가 앞에 있는지 확인한다. [`extract_variables_from_css`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L144-L176)에서 이 조건을 읽을 수 있다.
+## 대괄호 안에서도 아무 문자나 허용하지 않습니다
 
-왜 변수 사용이 필요할까. 컴파일러는 어떤 테마 변수를 실제로 출력해야 하는지 판단하는 데 사용 정보를 활용할 수 있다. 클래스가 테마 변수를 참조하는 경로만 있는 것은 아니다. 일반 CSS에서 직접 `var(--color-brand)`를 사용할 수도 있다. 스캐너와 컴파일러 사이에 클래스 후보 외의 정보도 오갈 수 있다는 뜻이다.
+임의 값은 스캐너가 특히 조심해야 하는 구간입니다. `w-[calc(100%-2rem)]`에는 괄호가 있고, `[content:'a_b']`에는 문자열이 있습니다. 가장 가까운 `]`에서 멈추기만 하면 안쪽 대괄호나 문자열을 잘못 자를 수 있습니다. `ArbitraryValueMachine`은 별도의 괄호 스택과 문자열 기계를 갖습니다.
 
-이 부의 TypeScript 스캐너는 결과 종류를 문자열 하나로 단순화하고 CSS 변수 사용을 따로 보고하지 않는다. 테마 변수도 모두 출력하므로 변수 사용을 추적해야 할 동기가 없다. 이 두 생략은 서로 연결되어 있다. 변수 가지치기를 추가할 때는 출력기만 고치는 것이 아니라 일반 CSS에서의 변수 사용 경로도 살펴야 한다.
+```rs
+// =======================
+// 예제 3.9: 임의 값 내부의 여닫는 괄호 확인 (crates/oxide/src/extractor/arbitrary_value_machine.rs 63~87행)
+// =======================
+                Class::OpenParen | Class::OpenBracket | Class::OpenCurly => {
+                    if !self.bracket_stack.push(cursor.curr()) {
+                        return self.restart();
+                    }
+                    cursor.advance();
+                }
 
-## 파일 스캔의 증분 상태는 별도 문제다
+                Class::CloseParen | Class::CloseBracket | Class::CloseCurly
+                    if !self.bracket_stack.is_empty() =>
+                {
+                    if !self.bracket_stack.pop(cursor.curr()) {
+                        return self.restart();
+                    }
+                    cursor.advance();
+                }
 
-`Scanner.scan()`은 파일을 발견하고 읽은 뒤 추출 결과를 모아 정렬한다. `scan_content()`는 파일 또는 직접 전달한 내용의 변경 목록을 받는다. [`scanner/mod.rs`](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L132-L239)를 읽으면 파일 경로를 정규화하고 알려진 파일과 새 파일을 나누며 직접 전달한 내용은 별도로 처리한다.
+                // End of an arbitrary value
+                //
+                // 1. All brackets must be balanced
+                // 2. There must be at least a single character inside the brackets
+                Class::CloseBracket
+                    if start_pos + 1 != cursor.pos && self.bracket_stack.is_empty() =>
+                {
+                    return self.done(start_pos, cursor);
+                }
+```
 
-이 상태는 추출기의 괄호 스택과 수명이 다르다. 괄호 스택은 후보 하나를 읽는 동안 필요한 상태이고 파일 집합은 여러 스캔 호출에 걸쳐 유지되는 상태다. 두 상태를 같은 객체에 넣을 수도 있지만 이해할 때는 수명을 나누어야 한다. 매 호출마다 초기화해야 하는 것과 재사용해야 하는 것이 다르기 때문이다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/arbitrary_value_machine.rs#L63-L87)
 
-원본에는 전처리기(preprocessor) 디렉터리도 있다. 언어별 입력을 후보 추출에 적합한 형태로 바꾸는 책임이 분리되어 있다. 실습은 전처리를 구현하지 않으므로 특정 템플릿 언어의 경계 사례를 원본과 동일하게 처리한다고 주장하지 않는다. 지원 입력을 늘리고 싶다면 전체 언어 파서와 단순 경계 검사 사이에 이런 중간 선택지도 있다는 점을 배울 수 있다.
+여는 괄호를 만나면 종류를 기억하고, 닫는 괄호는 마지막으로 연 종류와 맞아야 합니다. 바깥 대괄호의 끝은 내부 스택이 비었고 내용이 최소 한 글자 있을 때만 완성됩니다. 따라서 단순히 괄호 개수가 같다는 것만으로는 충분하지 않습니다. 순서와 바깥 경계를 함께 확인해야 합니다.
 
-## 테스트가 보여 주는 것과 보여 주지 않는 것
+이 스택은 크기가 32인 고정 배열을 사용합니다. `push`는 배열이 가득 찼을 때 거짓을 반환하고, 호출한 상태 기계는 그 경우 후보 해석을 다시 시작합니다. 작은 버퍼를 사용한다는 결정과 넘쳤을 때의 행동이 연결되어 있습니다. 제한을 둔 자료구조라면 그 제한을 넘는 입력을 어떻게 처리하는지까지 읽어야 실제 계약이 보입니다.
 
-실습 테스트는 HTML 속성, JavaScript 배열, 중복 후보, 임의 값의 내부 문자열을 한 입력에 섞는다. 기대 결과는 필요한 후보들이 포함되어 있고 `p-4`가 중복되지 않는다는 것이다. 모든 일반 단어가 제거되었다고 요구하지 않는다. 이 함수의 계약과 맞는 단언이다.
+값 안에서 따옴표를 만나면 문자열 기계에 넘깁니다. 문자열 안의 괄호는 바깥 균형에 포함되지 않아야 하기 때문입니다. 앞 장의 CSS 파서와 비슷한 원리이지만, 여기서는 클래스 후보를 위한 더 좁은 문자 조건을 함께 적용합니다. 모든 CSS 값 텍스트를 공백 포함 그대로 클래스 이름에 넣을 수 있다는 뜻은 아닙니다.
 
-다른 테스트는 보간 문자열을 컴파일러까지 전달해서 `bg-red-500`이 생기지 않는지 확인한다. 스캐너가 계산하지 않은 이름을 뒤의 단계가 만들어내지 않는다는 통합 경계를 확인한다. 또 일반 단어가 섞인 소스를 컴파일해서 실제 선언은 `display: flex` 하나만 나오는지 검사한다. 관대한 추출과 엄격한 생성이 함께 작동하는지 보는 테스트다.
+```rs
+// =======================
+// 예제 3.10: 문자열, 공백, 보간처럼 보이는 입력의 처리 (crates/oxide/src/extractor/arbitrary_value_machine.rs 89~109행)
+// =======================
+                // Start of a string
+                Class::Quote => match self.string_machine.next(cursor) {
+                    MachineState::Idle => return self.restart(),
+                    MachineState::Done(_) => cursor.advance(),
+                },
 
-원본 Rust 테스트는 읽기 근거로 사용한다. 이 실습에서 Rust 테스트를 실행하지 않는다. 따라서 원본의 모든 플랫폼별 파일 탐색이나 병렬 실행을 검증했다고 보고할 수 없다. 실제 패키지 비교 테스트는 TypeScript 코어의 일부 CSS 생성 결과에 대한 증거이며 Rust 스캐너 전체의 동등성 테스트가 아니다.
+                // Any kind of whitespace is not allowed
+                Class::Whitespace => return self.restart(),
 
-## 원본과의 차이
+                // String interpolation-like syntax is not allowed. E.g.: `[${x}]`
+                Class::Dollar if matches!(cursor.next().into(), Class::OpenCurly) => {
+                    return self.restart()
+                }
 
-- 입력은 이미 메모리에 있는 문자열이다. 폴더 탐색, glob, 무시 규칙, 파일 감시는 없다.
-- 상태 기계를 후보, 유틸리티, 변형별로 분리하지 않은 단순 구현이다.
-- 원본의 비대칭 경계와 언어별 전처리, 내부 구간 최적화를 재현하지 않는다.
-- CSS 변수 참조를 별도 결과로 반환하지 않는다.
-- 완성된 문자열만 찾으며 JavaScript 실행이나 템플릿 보간을 계산하지 않는다.
-- 처리량이나 원본과 같은 시간 복잡도를 보장하지 않는다.
+                // Everything else is valid
+                _ => cursor.advance(),
+            };
+        }
 
-## 정리와 연습 문제
+        self.restart()
+    }
+```
 
-스캐너는 정답 클래스 목록을 만드는 판정기가 아니라 다음 단계가 판단할 문자열 구간을 찾는 도구다. 이 역할을 좁히면 다양한 소스 형식을 다루면서도 테마와 유틸리티 등록에 의존하지 않을 수 있다. 원본 Oxide의 복잡함은 그 좁은 역할을 실제 소스 언어와 파일 시스템에서 정확하고 반복 가능하게 수행하려는 데서 나온다.
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/arbitrary_value_machine.rs#L89-L109)
 
-1. 배열과 중첩 함수 호출 안의 후보를 더 정확히 찾는 테스트를 추가한다. 해답 방향은 바깥 후보 실패와 안쪽 후보 성공을 따로 관찰하고, 이미 채택한 큰 구간에 덮인 내부 구간을 제거하는 것이다.
-2. 결과를 `Candidate`와 `CssVariable`의 판별 유니온으로 바꿔 본다. 해답 방향은 일반 CSS의 `var(--name)` 사용과 변수 정의를 구별하는 별도 추출 경로다.
-3. 후보 추출 순서를 바꿔도 생성 CSS가 같아야 하는 테스트를 설계한다. 해답 방향은 스캐너 정렬과 컴파일러 정렬이 다른 책임이라는 사실을 사용한다.
-4. 보간 대신 완성된 문자열 선택을 사용하는 입력 두 가지를 만든다. 해답 방향은 실행 결과가 동적인 것과 후보의 철자가 소스에 없는 것을 구별하는 것이다.
+일반 공백이 나오면 후보를 재시작하고, 달러 기호 뒤에 여는 중괄호가 이어지는 보간 모양도 거절합니다. 이 코드는 프로그램의 변수를 평가하려는 시도를 하지 않습니다. 값이 완성된 텍스트로 존재하지 않으면 나중에 실행해서 얻을 이름을 스스로 합성하지 않습니다. 동적 클래스를 설명할 때 기억해야 할 경계가 바로 이것입니다.
+
+예를 들어 색 이름을 변수로 받아 `bg-`와 `-500` 사이에 끼우는 템플릿은 런타임에 완성될 수 있지만, 스캐너가 그 실행 결과를 모두 알아낼 수는 없습니다. 반대로 조건에 따라 이미 완성된 `bg-red-500`과 `bg-blue-500` 중 하나를 고르는 문자열들이 소스에 있다면 각각을 발견할 기회가 있습니다. 차이는 조건식의 복잡도가 아니라 완성된 이름이 텍스트로 존재하는지입니다.
+
+## 바깥 시도가 실패해도 안쪽 후보는 남깁니다
+
+추출기에는 `in_flight_spans`라는 임시 구간 목록이 있습니다. 바깥 후보를 읽는 시도가 실패했다고 그동안 지나온 안쪽 구간을 모두 버리지는 않습니다. `[ClassPrefix('gap-y-4')]` 같은 입력은 전체가 하나의 유틸리티가 아니어도 내부에 유효해 보이는 이름이 있을 수 있습니다.
+
+`extract_sub_candidates`는 지정된 범위에서 여는 대괄호를 찾아 그 다음 위치로 새 커서를 옮기고, 새 후보 기계로 안쪽을 다시 읽습니다. 여기서 재시도는 같은 실패를 무조건 반복하는 일반적인 재시도와 다릅니다. 바깥 문법으로 읽던 범위를 안쪽 후보라는 다른 관점에서 해석합니다. 처음 해석이 포괄하지 못한 국소 구간을 복구하는 것입니다.
+
+그렇다면 바깥 후보도 성공하고 안쪽 후보도 발견되면 둘 다 내보내야 할까요? 원본은 겹치는 구간을 정리합니다.
+
+```rs
+// =======================
+// 예제 3.11: 더 큰 후보에 포함된 내부 구간을 제거 (crates/oxide/src/extractor/mod.rs 213~231행)
+// =======================
+fn drop_covered_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    if spans.len() <= 1 {
+        return spans;
+    }
+
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+
+    let mut result = Vec::with_capacity(spans.len());
+    let mut max_end = None;
+
+    for span in spans {
+        if max_end.is_none_or(|end| span.end > end) {
+            result.push(span);
+            max_end = Some(span.end);
+        }
+    }
+
+    result
+}
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/extractor/mod.rs#L213-L231)
+
+시작 위치는 오름차순으로, 시작이 같을 때 끝 위치는 내림차순으로 정렬합니다. 같은 자리에서 시작하는 긴 구간이 먼저 오도록 만든 뒤, 지금까지의 가장 큰 끝보다 더 나아가는 구간만 남깁니다. 이미 남긴 후보 안에 완전히 포함되는 구간은 따로 보낼 필요가 없습니다.
+
+여기에서 정렬은 CSS 출력 순서를 정하는 작업이 아닙니다. 원문에서 겹치는 구간을 정리하기 위한 정렬입니다. 뒤의 컴파일러도 정렬을 하지만 기준과 목적이 전혀 다릅니다. 이름이 같은 연산을 여러 단계에서 만났을 때는 무엇을 비교하고 어떤 정보를 버리는지부터 확인해야 합니다. 원본의 후보 위치 순서는 최종 CSS 우선순위의 근거가 되지 않습니다.
+
+이 구조는 스캐너의 넓은 발견 정책을 조금 더 정확하게 보여 줍니다. 모든 부분 문자열을 무작정 내보내는 것이 아니라, 큰 후보가 성립하면 그 경계를 우선하고, 큰 후보가 성립하지 않을 때 안쪽의 가능성을 살립니다. 가능한 이름을 잃지 않으면서 중복과 조각을 줄이는 절충입니다. 어느 방향의 오류를 뒤 단계에서 복구할 수 있는지 고려한 선택으로 읽을 수 있습니다.
+
+## CSS 변수는 정의보다 사용을 찾습니다
+
+추출 결과에 CSS 변수가 따로 있다는 사실을 이제 다시 보겠습니다. 일반 소스에서 찾은 `--brand`는 외부에서 사용된 테마 변수라는 신호가 될 수 있습니다. CSS 파일을 처리하는 전용 경로는 조금 더 좁습니다. 변수 모양을 찾은 뒤 그 앞에 `var(`가 있는지 확인합니다.
+
+`extract_variables_from_css`의 주석은 정의가 아니라 사용된 변수에 관심이 있다고 설명합니다. `--brand: red`라는 선언이 존재한다는 이유만으로 그 변수를 사용 중이라고 표시하면, 사용하지 않는 테마 변수를 정리하기 어려워집니다. 반면 `color: var(--brand)`는 실제 참조를 나타내므로 그 변수가 남아야 할 근거가 됩니다.
+
+이 처리는 CSS 전체의 변수 의미를 평가하는 것은 아닙니다. 브라우저의 모든 상속 관계나 최종 계산값을 알아내는 단계가 아니라, 명시적인 변수 참조를 발견하는 단계입니다. 그래도 단순히 `--`로 시작하는 모든 텍스트를 같은 것으로 취급하는 것보다 목적에 맞는 정보를 전달합니다. 사용 추적에서 정의와 참조를 나누는 원리는 다른 언어의 의존성 분석에서도 반복해서 등장합니다.
+
+1장의 빌더에서 `--`로 시작하는 입력을 `markUsedVariable`로 넘기던 분기가 여기와 이어집니다. 스캐너가 변수 사용을 알려주고, 테마는 그 표시를 기억하며, 최적화는 사용된 변수를 남깁니다. 여러 파일에 흩어진 코드가 같은 정보의 흐름을 완성합니다. 한 함수만 읽어서 변수 출력 정책을 설명하기 어려운 이유입니다.
+
+## 확장자를 안다고 언어 전체를 실행하지는 않습니다
+
+`pre_process_input`에는 확장자에 따른 전처리 목록이 있습니다. Markdown, Vue, Svelte, Rust 등 몇 가지 형식은 전처리기를 거치고, 목록에 없는 형식은 원래 내용을 그대로 사용합니다. '모든 파일을 완전히 똑같은 텍스트로 읽는다'고 단정하면 이 실제 분기를 놓칩니다.
+
+```rs
+// =======================
+// 예제 3.12: 필요한 형식만 전처리한 뒤 공통 추출기로 전달 (crates/oxide/src/scanner/mod.rs 483~504행)
+// =======================
+pub fn pre_process_input(content: Vec<u8>, extension: &str) -> Vec<u8> {
+    use crate::extractor::pre_processors::*;
+
+    match extension {
+        "clj" | "cljs" | "cljc" => Clojure.process(&content),
+        "heex" | "eex" | "ex" | "exs" => Elixir.process(&content),
+        "cshtml" | "razor" => Razor.process(&content),
+        "haml" => Haml.process(&content),
+        "json" | "jsonl" | "ndjson" => Json.process(&content),
+        "md" | "mdx" => Markdown.process(&content),
+        "pug" => Pug.process(&content),
+        "rb" | "erb" => Ruby.process(&content),
+        "slim" | "slang" => Slim.process(&content),
+        "svelte" => Svelte.process(&content),
+        "rs" => Rust.process(&content),
+        "tt" | "tt2" | "tx" => TemplateToolkit.process(&content),
+        "twig" => Twig.process(&content),
+        "vue" => Vue.process(&content),
+        _ => content,
+    }
+}
+
+```
+
+[원본 보기](https://github.com/tailwindlabs/tailwindcss/blob/c2b24dd15fed1c59dd521bd86082f520c9f5ad0d/crates/oxide/src/scanner/mod.rs#L483-L504)
+
+그러나 전처리가 있다는 사실과 해당 언어의 프로그램을 실행한다는 사실도 다릅니다. 이 함수는 바이트 내용을 후보 추출에 맞게 준비해서 돌려줍니다. 런타임의 변수나 조건을 평가한 값이 반환 타입에 나타나지 않습니다. 언어별 표기 차이를 보정하는 책임과 프로그램 의미를 해석하는 책임을 구별해야 합니다.
+
+그 뒤 공통 추출은 파일 내용들을 병렬 반복하고, 줄 경계로 나눈 조각에 추출기를 적용합니다. 결과는 집합으로 합쳐 중복을 제거합니다. 후보가 반복해서 등장하는 것이 일반적이므로, 최종 결과를 만드는 과정에서도 같은 이름을 계속 복사해 출력하지 않을 수 있습니다. 중복 제거가 한 곳에만 존재하는 것이 아니라 서로 다른 수명의 자료를 모으는 경계마다 나타납니다.
+
+병렬 실행 때문에 파일 발견 순서가 최종 CSS에 그대로 영향을 주어서는 안 됩니다. 스캐너는 이름을 정렬해서 전달할 수 있고, 컴파일러는 다시 의미에 따른 정렬을 수행합니다. 각 단계가 자기 계약을 보장하므로 우연히 어떤 파일을 먼저 읽었는지가 스타일 우선순위의 규칙이 되지 않습니다. 8장에서 이 연결을 다시 확인하겠습니다.
+
+## 느슨하게 찾고 엄격하게 생성합니다
+
+스캐너가 내보낸 이름에 일반 단어가 섞여도 코어의 `compileCandidates`는 등록된 유틸리티와 변형, 값 해석 결과를 확인합니다. `class`, `true`, `flex`를 함께 주었다고 세 규칙이 모두 생겨야 하는 것은 아닙니다. 기본 환경에서 `flex`만 의미 있는 선언을 만들 수 있습니다. 발견 단계가 확정하지 않았던 결정을 여기에서 내립니다.
+
+이 부의 `03-scanning-candidates/reading-boundary.test.ts`는 실제 `tailwindcss`에 그런 후보 목록을 직접 넣어, 넓은 목록을 받아도 유효한 규칙만 생성하는 경계를 확인합니다. 소스에 완성되지 않은 동적 이름을 전달했을 때 완성된 색상 클래스가 저절로 생기지 않는 것도 확인합니다. 이 검증은 Rust 스캐너의 실행 검증이 아니라, 스캐너 뒤에 있는 컴파일러 계약의 실행 검증입니다.
+
+Rust의 실제 추출 동작은 이 장에서 읽은 상태 기계와 원본 테스트를 근거로 설명했습니다. 저장소의 검증 명령은 TypeScript 실습을 실행하며 Rust 도구 모음을 빌드하지 않습니다. 따라서 이 장의 증거를 읽을 때 소스에서 확인한 정책, 원본 테스트에 기록된 기대값, 여기에서 실행한 패키지 결과를 구별하면 좋습니다. 같은 결론을 말하는 것처럼 보여도 확인한 경계는 다릅니다.
+
+미니 컴파일러의 추출 테스트는 완성된 이름과 동적 보간을 손으로 따라가는 데 사용할 수 있습니다. 소스 문자열을 입력하고 발견한 후보를 빌더에 넣어 보는 짧은 경로입니다. 그 경로를 확인한 다음에는 다시 원본으로 돌아와, 왜 별도의 상태 기계와 구간 정리, 변수 추적이 필요한지 읽는 편이 좋습니다. 작은 예는 질문을 선명하게 만들고, 답은 실제 코드에서 찾습니다.
+
+## 정리하면
+
+- 파일 탐색과 바이트에서 후보를 찾는 추출은 서로 다른 상태와 계약을 가집니다.
+- 추출기는 유효해 보이는 구간을 찾으며, 테마나 등록된 유틸리티의 의미까지 확정하지 않습니다.
+- 변형과 유틸리티 상태 기계는 같은 위치에서 별도로 시도하고 결과를 조합합니다.
+- 문자열, 괄호, 앞뒤 경계와 부분 후보 복구가 발견의 정확도를 높입니다.
+- CSS 변수 사용은 별도로 전달되며, 후보 목록의 누적과 최종 CSS 정렬은 구별됩니다.
+
+제가 이 코드를 읽고 배운 것은 앞 단계가 모든 것을 알아야 좋은 파이프라인이 되는 것은 아니라는 점입니다. 알 수 없는 의미를 억지로 판정하지 않고, 뒤 단계가 판단할 수 있는 정보를 보존하는 편이 더 정확할 수 있습니다. 다만 그 느슨함은 책임을 미루는 말로 끝나지 않습니다. 뒤에서 실제로 엄격하게 판단하는 코드가 있어야 완성됩니다.
+
+다음 장에서는 그 판단의 첫 단계인 `candidate.ts`를 읽습니다. 스캐너가 하나의 문자열로 넘긴 `hover:md:bg-red-500/50`을 변형, 루트, 값, 수정자로 나누되 값 안의 구분자를 건드리지 않는 방법을 살펴보겠습니다.
