@@ -64,7 +64,9 @@ for (const file of files) {
             )
             let close = next + 1
             while (close < lines.length && !lines[close].startsWith('\`\`\`')) close++
-            const missing = lines
+            // 캡션에 labs/ 경로가 있는 블록은 실습 코드다. 바로 앞 문장의 원본 링크와 대조하지 않는다.
+            const isLab = lines.slice(next + 1, Math.min(close, next + 6)).some((text) => /^\s*\/\/\s*labs\//.test(text))
+            const missing = isLab ? [] : lines
               .slice(next + 1, close)
               .map((text) => text.trim())
               .filter((text) => text && !/^(\/\/|\/\*|\*|#)/.test(text) && !/^(\.\.\.|…)/.test(text) && !text.includes('// ...'))
